@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ..db import get_db
@@ -36,11 +35,12 @@ def fulltext(
 @router.get('/status', summary='检索后端状态')
 def status(db: Session = Depends(get_db)) -> dict[str, object]:
     backend = search_service.get_backend(db)
-    fts_available = search_service.Fts5Backend.available(db)
-    if fts_available:
-        indexed = int(db.execute(text(f'SELECT count(*) FROM {search_service.FTS_TABLE}')).scalar() or 0)
-    elif isinstance(backend, search_service.ManticoreBackend):
+    fts_available = isinstance(backend, search_service.Fts5Backend)
+    if isinstance(backend, search_service.ManticoreBackend):
+        db.close()
         indexed = backend.count()
+    elif isinstance(backend, search_service.Fts5Backend):
+        indexed = backend.count(db)
     else:
         indexed = 0
     return {

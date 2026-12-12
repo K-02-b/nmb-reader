@@ -258,6 +258,9 @@ class ThreadSuggestion(Base):
     __table_args__ = (Index('idx_suggestion_thread', 'thread_id', 'status'),)
 
 
+TASK_NEWEST_INDEX = Index('idx_task_newest', 'submitted_at', 'task_id')
+
+
 class DownloadTask(Base):
     """下载/图片任务；kind=images 时 page/total_pages 表示已本地化/待本地化张数。"""
 
@@ -277,7 +280,43 @@ class DownloadTask(Base):
     submitted_at: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     finished_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
-    __table_args__ = (Index('idx_task_status', 'status', 'submitted_at'),)
+    __table_args__ = (Index('idx_task_status', 'status', 'submitted_at'), TASK_NEWEST_INDEX)
+
+
+class DataMigration(Base):
+    """已完成的数据修复。只在全量校验成功后随同一事务提交。"""
+
+    __tablename__ = 'data_migration'
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+
+
+class PendingIndex(Base):
+    """与正文同事务记录未同步的串。重试时即使正文未再变化，也要修复整串。"""
+
+    __tablename__ = 'pending_index'
+    thread_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    revision: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class SearchIndex(Base):
+    """全文索引的发布指针和上次已完成的重建批次。"""
+
+    __tablename__ = 'search_index'
+    name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    active: Mapped[str] = mapped_column(String(160), nullable=False)
+    staging: Mapped[str | None] = mapped_column(String(160))
+    last_id: Mapped[int] = mapped_column(Integer, default=0)
+    written: Mapped[int] = mapped_column(Integer, default=0)
+    stale: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class RebuildChange(Base):
+    """全量扫描期间又被修改的串，发布前需按当前事实库重放。"""
+
+    __tablename__ = 'rebuild_change'
+    name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    thread_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    revision: Mapped[str] = mapped_column(String(32), nullable=False)
 
 
 class PendingCleanup(Base):

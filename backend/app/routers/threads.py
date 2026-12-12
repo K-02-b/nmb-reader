@@ -10,10 +10,21 @@ from sqlalchemy.orm import Session
 from ..db import get_db
 from ..deps import require_thread_edit, require_user
 from ..errors import conflict, not_found
-from ..models import AppUser, DownloadTask, PendingCleanup, Post, PostBody, PostBookmark, TagRegistry, Thread, ThreadTag
+from ..models import (
+    AppUser,
+    DownloadTask,
+    PendingCleanup,
+    PendingIndex,
+    Post,
+    PostBody,
+    PostBookmark,
+    TagRegistry,
+    Thread,
+    ThreadTag,
+)
 from ..schemas import CamelModel, Paged, PostBookmarkOut, PostOut, TagOut, TagVocabulary, ThreadOut
 from ..services import auth as auth_service
-from ..services import maintenance
+from ..services import maintenance, search
 from ..services import queue as queue_service
 from ..services import threads as service
 
@@ -121,9 +132,17 @@ def list_posts(
     po_only: bool = Query(False, alias='poOnly'),
     db: Session = Depends(get_db),
 ) -> Paged[PostOut]:
-    if service.get_thread(db, thread_id) is None:
+    # 阅读接口只需确认串与串首存在，无需反复加载正文和标签。
+    exists = db.scalar(
+        select(Thread.thread_id)
+        .join(PostBody, PostBody.thread_id == Thread.thread_id)
+        .where(Thread.thread_id == thread_id, PostBody.id == thread_id)
+    )
+    if exists is None:
         raise not_found('串不存在或不是主串', 'THREAD_NOT_FOUND')
-    items, total, _page_count = service.list_posts(db, thread_id, page, page_size, paging_mode, keyword, po_only)
+    items, total, _page_count = service.list_posts(
+        db, thread_id, page, page_size, paging_mode, keyword, po_only, count_pages=False
+    )
     return Paged[PostOut](items=items, total=total, page=page, page_size=page_size)
 
 
@@ -227,11 +246,13 @@ def delete_thread(
     )
     if running:
         raise conflict('该串仍有任务运行，请在任务结束后删除', 'TASK_EXISTS')
+    db.execute(delete(PendingIndex).where(PendingIndex.thread_id == thread_id))
     db.merge(PendingCleanup(thread_id=thread_id, retry_at=auth_service.now_ts() + 60))
     db.execute(delete(PostBody).where(PostBody.thread_id == thread_id))
     db.execute(delete(Post).where(Post.thread_id == thread_id))
     db.execute(delete(ThreadTag).where(ThreadTag.thread_id == thread_id))
     db.execute(delete(Thread).where(Thread.thread_id == thread_id))
+    search.note_content_change(db, thread_id)
     db.commit()
     maintenance.finish_cleanup(db, thread_id)
     auth_service.log(db, 'warn', 'thread', f'删除串 No.{thread_id}', user.user_id)
