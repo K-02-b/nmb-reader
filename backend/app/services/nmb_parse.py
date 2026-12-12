@@ -13,9 +13,10 @@ import logging
 import re
 import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import UTC, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from itertools import chain
 
 log = logging.getLogger('xdnmb.fetch')
 
@@ -371,12 +372,19 @@ def build_thread(thread_id: int, pages: list[tuple[int, str]], tags: list[dict] 
             op = current_op or op
         posts.extend(replies)
 
+    board = next((parse_board(html) for page_num, html in pages if page_num == 1), None)
+    return _assemble_thread(thread_id, op, posts, board, tags)
+
+
+def _assemble_thread(
+    thread_id: int, op: dict | None, posts: list[dict], board: str | None, tags: list[dict] | None = None
+) -> dict:
     if op is None:
         raise FetchError('未能解析出串首', code='PARSE_FAILED')
 
     seen: set[int] = set()
     unique: list[dict] = []
-    for post in [op, *posts]:
+    for post in chain((op,), posts):
         if post['id'] in seen:
             continue
         seen.add(post['id'])
@@ -399,7 +407,7 @@ def build_thread(thread_id: int, pages: list[tuple[int, str]], tags: list[dict] 
             'installment': None,
             'createdAt': op['createdAt'],
             'updatedAt': unique[-1]['createdAt'],
-            'board': next((parse_board(html) for page_num, html in pages if page_num == 1), None),
+            'board': board,
             'title': fallback_title(op),
             'excerpt': re.sub(r'\s+', ' ', op['content'])[:90],
             'img': op['img'],
@@ -454,11 +462,14 @@ def download_thread(
 
         plan = range(first_page_num + 1, total_pages + 1)
         need = total_pages - first_page_num + 1
-        pages: dict[int, str] = {}
+        pages: dict[int, list[dict]] = {}
+        first_post = None
+        board = None
         seen_signatures: set[tuple] = set()
 
         def absorb(page_num: int, page_html: str) -> None:
             """解析一页、检测重复、记进度。"""
+            nonlocal first_post, board
             op, replies = parse_page(page_html, thread_id, page_num)
             if (
                 (op and op['id'] != thread_id)
@@ -472,7 +483,10 @@ def download_thread(
                 if signature in seen_signatures:
                     raise CookieInvalid()
                 seen_signatures.add(signature)
-            pages[page_num] = page_html
+            if page_num == 1:
+                first_post = op
+                board = parse_board(page_html)
+            pages[page_num] = replies
             if on_page and page_num >= first_page_num:
                 on_page(len(pages), need, len(replies))
 
@@ -489,13 +503,19 @@ def download_thread(
                 absorb(*fetch_one(page_num))
         else:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='nmb-fetch') as pool:
-                futures = {pool.submit(fetch_one, page_num): page_num for page_num in plan}
+                # 只保留并发窗口内的 HTML。进度和重复检测仍在当前线程串行执行。
+                remaining = iter(plan[workers:])
+                pending = {pool.submit(fetch_one, page) for page in plan[:workers]}
                 try:
-                    for future in as_completed(futures):
-                        # as_completed 的消费和进度回调都在当前线程串行执行。
-                        absorb(*future.result())
+                    while pending:
+                        done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                        for future in done:
+                            absorb(*future.result())
+                            page = next(remaining, None)
+                            if page is not None:
+                                pending.add(pool.submit(fetch_one, page))
                 except BaseException:
-                    for future in futures:
+                    for future in pending:
                         future.cancel()
                     raise
 
@@ -504,4 +524,5 @@ def download_thread(
         if should_stop and should_stop():
             raise FetchError('任务已取消', code='CANCELLED')
 
-    return build_thread(thread_id, sorted(pages.items()))
+    posts = [post for page in sorted(pages) for post in pages[page]]
+    return _assemble_thread(thread_id, first_post, posts, board)

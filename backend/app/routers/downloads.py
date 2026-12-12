@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from concurrent.futures import Future
+from threading import Lock
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
@@ -90,6 +92,34 @@ def _tasks(
     ]
 
 
+# 任务列表对所有已登录用户相同。只合并同时在查的同一窗口，不缓存上一轮数据。
+_inflight: dict[tuple, Future[list[dict]]] = {}
+_guard = Lock()
+
+
+def _snapshot(db: Session, limit: int, since: int | None, status_kind: str | None, with_ahead: bool) -> list[dict]:
+    key = (db.get_bind(), limit, since, status_kind, with_ahead)
+    with _guard:
+        future = _inflight.get(key)
+        leader = future is None
+        if leader:
+            future = _inflight[key] = Future()
+    if not leader:
+        # 每条连接已经单独复核登录态。等待其他线程时也不占数据库连接。
+        db.close()
+        return future.result()
+    try:
+        payload = [task.model_dump(by_alias=True) for task in _tasks(db, limit, since, status_kind, with_ahead)]
+        future.set_result(payload)
+        return payload
+    except BaseException as exc:
+        future.set_exception(exc)
+        raise
+    finally:
+        with _guard:
+            del _inflight[key]
+
+
 def _sse(event: str, data: object) -> str:
     return f'event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n'
 
@@ -164,7 +194,7 @@ async def stream(
         with managed_session() as db:
             if auth.resolve_session(db, token) is None:
                 return None
-            return [task.model_dump(by_alias=True) for task in _tasks(db, limit, since, status_kind, with_ahead)]
+            return _snapshot(db, limit, since, status_kind, with_ahead)
 
     initial = await run_in_threadpool(snapshot)
     if initial is None:
@@ -173,7 +203,7 @@ async def stream(
     async def event_source() -> AsyncIterator[str]:
         # 断线后浏览器隔多久重连（毫秒）
         yield 'retry: 3000\n\n'
-        known: dict[str, str] = {}
+        known: dict[str, dict] = {}
         first = True
         idle = 0
         while True:
@@ -182,14 +212,14 @@ async def stream(
             payload = initial if first else await run_in_threadpool(snapshot)
             if payload is None:
                 return
-            # 逐条比对序列化结果：状态、进度、排队位置、消息有任何变化都算
-            current = {item['taskId']: json.dumps(item, ensure_ascii=False, sort_keys=True) for item in payload}
+            # 比较整条快照，只在实际发送事件时序列化。
+            current = {item['taskId']: item for item in payload}
             if first:
                 yield _sse('tasks', payload)
                 first = False
                 idle = 0
             else:
-                changed = [item for item in payload if current[item['taskId']] != known.get(item['taskId'])]
+                changed = [item for tid, item in current.items() if item != known.get(tid)]
                 removed = [task_id for task_id in known if task_id not in current]
                 if changed or removed:
                     if changed:

@@ -51,7 +51,7 @@ cd nmb-reader
 ```bash
 docker compose logs -f worker          # 看抓取进度
 docker compose restart worker          # 改完 .env 里的 Cookie 后重启 worker
-docker compose --profile init run --rm init python scripts/build_index.py --reset   # 重建索引
+docker compose exec api python scripts/build_index.py     # 重建全文索引，自动续建
 docker compose exec db pg_dump -U xdnmb xdnmb > backup.sql                          # 备份关系库
 docker compose exec api python scripts/manage_users.py --user admin --password '新口令'
 docker compose down                    # 停止（数据在命名卷里，不会丢）
@@ -82,10 +82,12 @@ PYTHON_IMAGE=docker.m.daocloud.io/library/python:3.12-slim
 - **端口**：`XDNMB_PORT` 默认 8080；容器内监听 8080。
 - **图片卷**：原图很占空间（一个串 1G 量级不罕见），可以设 `THREAD_READER_IMAGES_ENABLED=false`
   只存链接，访问时回源图床。
-- **检索降级**：Manticore 没起来时搜索会自动退回 `LIKE` 并写 warn 日志，阅读/下载不受影响，
-  所以 `search` 用 `service_started` 而不是 `service_healthy`，不会把整个栈卡住。
-- **重建索引**：任何「搜索结果不对/缺失」的情况，先跑 `build_index.py --reset`——
-  索引是派生数据，重建永远安全。
+- Manticore 故障时，只有不超过 `THREAD_READER_SEARCH_FALLBACK_MAX_POSTS` 楼的库才会自动回退到
+  `LIKE`。默认上限为 50,000，设为 0 关闭回退。大库会收到 `503 SEARCH_UNAVAILABLE`，仍可正常阅读。
+- 升级时先备份，保持 API、worker、init 镜像版本一致。大库首次建串首索引可能需要较长时间并阻塞写入。
+  全文重建需要额外容纳临时索引的空间。中断后重跑同一命令会接着建，核对总数后切换。
+  若断点或检索卷损坏，用 `docker compose exec api python scripts/build_index.py --reset` 放弃断点重新构建。
+  SQLite 单机版在 `compose` 后加 `-f compose.sqlite.yaml`。
 
 ## 排错
 

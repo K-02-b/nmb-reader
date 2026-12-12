@@ -6,7 +6,7 @@ import logging
 
 from fastapi import APIRouter, Depends, File, Path, Query, UploadFile
 from pydantic import ConfigDict, Field
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, select
 from sqlalchemy.orm import Session
 
 from ..db import get_db
@@ -17,6 +17,7 @@ from ..models import (
     BlacklistCookie,
     BlacklistThread,
     Bookmark,
+    PostBody,
     ReadProgress,
     Thread,
     UserSetting,
@@ -196,26 +197,19 @@ def list_bookmarks(
 ) -> list[BookmarkOut]:
     if expected_user_id is not None and expected_user_id != user.user_id:
         raise ApiError('登录账号已切换，请刷新页面', 'ACCOUNT_CHANGED', 409)
-    rows = list(
-        db.scalars(
-            select(Bookmark)
-            .join(Thread, Thread.thread_id == Bookmark.thread_id)
-            .where(Bookmark.user_id == user.user_id)
-            .order_by(Bookmark.created_at.desc())
-        )
+    rows = db.execute(
+        select(Bookmark.thread_id, Bookmark.page_num, Bookmark.created_at, PostBody.title, PostBody.content)
+        .join(Thread, Thread.thread_id == Bookmark.thread_id)
+        .outerjoin(PostBody, and_(PostBody.thread_id == Bookmark.thread_id, PostBody.id == Bookmark.thread_id))
+        .where(Bookmark.user_id == user.user_id)
+        .order_by(Bookmark.created_at.desc(), Bookmark.thread_id.desc())
     )
-    items: list[BookmarkOut] = []
-    for bookmark in rows:
-        thread = thread_service.get_thread(db, bookmark.thread_id)
-        items.append(
-            BookmarkOut(
-                thread_id=bookmark.thread_id,
-                title=thread.title if thread else f'No.{bookmark.thread_id}',
-                page=bookmark.page_num,
-                created_at=bookmark.created_at,
-            )
+    return [
+        BookmarkOut(
+            thread_id=tid, title=thread_service.thread_title(tid, title, content), page=page, created_at=created
         )
-    return items
+        for tid, page, created, title, content in rows
+    ]
 
 
 @router.post('/bookmarks/{thread_id}/toggle', response_model=bool, summary='收藏/取消收藏')
@@ -308,6 +302,8 @@ def get_cookie_status(db: Session = Depends(get_db), user: AppUser = Depends(req
 def put_cookie(
     payload: CookieIn, db: Session = Depends(get_db), user: AppUser = Depends(require_user)
 ) -> CookieStatusOut:
+    if payload.verify:
+        db.commit()
     status = cookie_service.save(db, user, payload.cookie, verify=payload.verify)
     return CookieStatusOut(**status.as_dict())
 
@@ -322,13 +318,15 @@ def verify_cookie(db: Session = Depends(get_db), user: AppUser = Depends(require
     response_model=CookieStatusOut,
     summary='从二维码图片导入 Cookie（扫码导入）',
 )
-async def put_cookie_from_qrcode(
+def put_cookie_from_qrcode(
     image: UploadFile = File(..., description='包含 cookie 的二维码图片（PNG/JPG）'),
     db: Session = Depends(get_db),
     user: AppUser = Depends(require_user),
 ) -> CookieStatusOut:
     """上传二维码图片 → 解码 → 加密保存并校验；图片只在内存里处理。"""
-    data = await image.read()
+    # 鉴权已完成，在线程池解码和访问上游，期间不占用数据库连接。
+    db.commit()
+    data = image.file.read(qrcode_service.MAX_IMAGE_BYTES + 1)
     try:
         parsed = qrcode_service.parse_qr_image(data)
     except qrcode_service.QrDecodeError as exc:

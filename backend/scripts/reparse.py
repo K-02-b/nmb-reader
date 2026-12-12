@@ -10,75 +10,94 @@ from __future__ import annotations
 import argparse
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sqlalchemy import func, select  # noqa: E402
+from sqlalchemy import func, select, update  # noqa: E402
 
-from app.db import SessionLocal, init_db  # noqa: E402
-from app.models import Post, PostBody, Thread  # noqa: E402
+from app.db import init_db, managed_session  # noqa: E402
+from app.models import PendingIndex, Post, PostBody, Thread  # noqa: E402
 from app.services.cookies import decrypt_for_user  # noqa: E402
 from app.services.nmb_parse import BASE, FetchError, HttpSession, parse_page  # noqa: E402
+from app.services.search import note_content_change
 
 
 def page_count(db, thread_id: int) -> int:
     return int(db.scalar(select(func.max(Post.page_num)).where(Post.thread_id == thread_id)) or 1)
 
 
+PAGE_BATCH = 50
+ID_BATCH = 500
+
+
+def _update_batch(db, thread_id: int, contents: dict[int, str]) -> int:
+    """只比较本批抓到的楼号，保留未抓到的回复，忽略库中不存在的楼层。"""
+    ids = list(contents)
+    edits = []
+    for start in range(0, len(ids), ID_BATCH):
+        existing = db.execute(
+            select(PostBody.id, PostBody.content).where(
+                PostBody.thread_id == thread_id, PostBody.id.in_(ids[start : start + ID_BATCH])
+            )
+        )
+        edits.extend(
+            {'thread_id': thread_id, 'id': pid, 'content': contents[pid]}
+            for pid, body in existing
+            if body != contents[pid]
+        )
+    if edits:
+        db.execute(update(PostBody), edits, execution_options={'synchronize_session': False})
+        db.merge(PendingIndex(thread_id=thread_id, revision=uuid4().hex))
+        note_content_change(db, thread_id)
+    # 即使正文未变化，也要在下一轮网络请求前释放读事务。
+    db.commit()
+    if edits:
+        db.expire_all()
+    return len(edits)
+
+
 def reparse(db, thread_id: int, cookie: str, pause: float, workers: int, from_page: int = 1, retries: int = 2) -> int:
-    """重刷一个串的正文，返回改动的楼层数；抓失败的页会再补抓几轮。"""
-    known = dict(db.execute(select(PostBody.id, PostBody.content).where(PostBody.thread_id == thread_id)).all())
+    """重刷一个串的正文，返回改动的楼层数。抓失败的页会再补抓几轮。"""
+    pages: range | list[int] = range(max(1, from_page), page_count(db, thread_id) + 1)
+    db.commit()
     changed = 0
 
-    with HttpSession(cookie=cookie) as session:
+    with (
+        HttpSession(cookie=cookie) as session,
+        ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix='nmb-reparse') as pool,
+    ):
 
-        def fetch(number: int) -> tuple[int, list[dict]]:
-            """只抓取 + 解析；SQLAlchemy 的 Session 不是线程安全的，写库留在主线程做。"""
-            time.sleep(pause)  # 每个通道自己的间隔
+        def fetch(number: int) -> list[dict]:
+            time.sleep(pause)
             html = session.get(f'{BASE}/t/{thread_id}?page={number}')
             op, replies = parse_page(html, thread_id, number)
-            return number, ([op] if op else []) + replies
+            return ([op] if op else []) + replies
 
-        def run(pages: list[int], round_no: int) -> list[int]:
-            """跑一轮，返回这一轮抓失败的页。"""
-            nonlocal changed
-            failed: list[int] = []
-            total = len(pages)
-            with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix='nmb-reparse') as pool:
-                futures = {pool.submit(fetch, number): number for number in pages}
-                for done, future in enumerate(as_completed(futures), start=1):
-                    try:
-                        _number, posts = future.result()
-                    except FetchError as exc:
-                        failed.append(futures[future])
-                        print(f'  第 {futures[future]} 页抓取失败：{exc}')
-                        continue
-                    for post in posts:
-                        post_id, content = post['id'], post['content']
-                        if known.get(post_id) == content:
-                            continue
-                        row = db.get(PostBody, (thread_id, post_id))
-                        if row is None:
-                            continue
-                        row.content = content
-                        known[post_id] = content
-                        changed += 1
-                    if done % 50 == 0 or done == total:
-                        db.commit()
-                        print(f'  第 {round_no} 轮 {done}/{total} 页，累计更新 {changed} 楼')
-            db.commit()
-            return failed
-
-        pages = list(range(max(1, from_page), page_count(db, thread_id) + 1))
         for round_no in range(1, retries + 2):
-            if not pages:
-                break
-            failed = run(pages, round_no)
+            failed: list[int] = []
+            for start in range(0, len(pages), PAGE_BATCH):
+                # Future 会保留解析结果。分批提交，避免在长串上同时持有整串新旧两份正文。
+                batch = pages[start : start + PAGE_BATCH]
+                futures = {number: pool.submit(fetch, number) for number in batch}
+                contents: dict[int, str] = {}
+                for number, future in futures.items():
+                    try:
+                        for post in future.result():
+                            contents.setdefault(post['id'], post['content'])
+                    except FetchError as exc:
+                        failed.append(number)
+                        print(f'  第 {number} 页抓取失败：{exc}')
+                changed += _update_batch(db, thread_id, contents)
+                print(f'  第 {round_no} 轮 {start + len(batch)}/{len(pages)} 页，累计更新 {changed} 楼')
             if not failed:
                 break
-            print(f'  这一轮有 {len(failed)} 页没抓到，重试：{failed}')
+            if round_no <= retries:
+                print(f'  这一轮有 {len(failed)} 页没抓到，重试：{failed}')
+            else:
+                print(f'  仍有 {len(failed)} 页抓取失败：{failed}')
             pages = failed
     return changed
 
@@ -95,8 +114,12 @@ def main() -> int:
     args = parser.parse_args()
 
     init_db()
-    with SessionLocal() as db:
-        targets = [t for t in (args.thread or list(db.scalars(select(Thread.thread_id)))) if db.get(Thread, t)]
+    with managed_session() as db:
+        if args.thread:
+            existing = set(db.scalars(select(Thread.thread_id).where(Thread.thread_id.in_(args.thread))))
+            targets = [tid for tid in args.thread if tid in existing]
+        else:
+            targets = list(db.scalars(select(Thread.thread_id).order_by(Thread.thread_id)))
         if not targets:
             print('没有需要处理的串')
             return 0

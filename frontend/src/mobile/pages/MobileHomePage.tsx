@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../../api/client';
 import type { Tag, Thread, ThreadQuery } from '../../api/types';
@@ -7,20 +7,7 @@ import { useTagVocab } from '../../state/TagVocabContext';
 import { FilterPanel } from '../../components/FilterPanel';
 import { MobileSheet } from '../MobileSheet';
 import { MobileThreadCard } from '../components/MobileThreadCard';
-
-/** 与桌面端一致：每页 10 条 */
-const PAGE_SIZE = 10;
-
-/** 跳到某一条时闪一下，和阅读页的楼层高亮保持一致 */
-function flashThread(el: Element) {
-  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  const node = el as HTMLElement;
-  node.style.transition = 'background 0.4s';
-  node.style.background = 'color-mix(in srgb, var(--accent) 12%, transparent)';
-  window.setTimeout(() => {
-    node.style.background = '';
-  }, 1400);
-}
+import { useThreadWindow } from './useThreadWindow';
 
 /**
  * 手机端目录页。
@@ -54,12 +41,30 @@ export function MobileHomePage() {
     board: searchParams.get('board'),
     keyword: searchParams.get('keyword') ?? undefined,
   });
-  const [items, setItems] = useState<Thread[]>([]);
-  const [total, setTotal] = useState(0);
-  const [page, setPage] = useState(1);
-  const [loading, setLoading] = useState(true);
-  const [more, setMore] = useState(false);
-  const [error, setError] = useState('');
+  const warn = useCallback((text: string) => notify(text, 'warn'), [notify]);
+  const {
+    items,
+    visible,
+    first,
+    total,
+    loading,
+    more,
+    error,
+    hasMore,
+    manualMore,
+    loadMore,
+    sentinel,
+    retry,
+    previous,
+    home,
+  } = useThreadWindow(
+    query,
+    revealId,
+    taskPulse,
+    warn,
+    (thread) => !isThreadBlocked(thread.threadId) && !isCookieBlocked(thread.cookie),
+  );
+  const bookmarkedIds = useMemo(() => new Set(bookmarks.map((item) => item.threadId)), [bookmarks]);
   const [filterOpen, setFilterOpen] = useState(false);
   /** 「更多操作」抽屉里那个串 */
   const [actionThread, setActionThread] = useState<Thread | null>(null);
@@ -67,100 +72,7 @@ export function MobileHomePage() {
   const canManage = Boolean(session?.permissions.includes('thread.edit'));
   const canDownload = Boolean(session?.permissions.includes('thread.download'));
 
-  const requestVersion = useRef(0);
-  const revealHandled = useRef(false);
-
-  // 初次展示、重试与刷新共用一次完整提交，不能只取成功的页跳过失败页。
-  const loadPages = useCallback(
-    async (count: number, silent = false, reveal: number | null = null) => {
-      const version = ++requestVersion.current;
-      setMore(false);
-      if (!silent) setLoading(true);
-      setError('');
-      try {
-        if (reveal) {
-          const position = await api.threadPosition(reveal, { ...query, pageSize: PAGE_SIZE }).catch(() => null);
-          if (version !== requestVersion.current) return;
-          if (position) count = position.page;
-          else notify('当前筛选条件下看不到这个串', 'warn');
-        }
-        const pages = await Promise.all(
-          Array.from({ length: count }, (_, index) =>
-            api.fetchThreads({ ...query, page: index + 1, pageSize: PAGE_SIZE }),
-          ),
-        );
-        if (version !== requestVersion.current) return;
-        setItems(pages.flatMap((item) => item.items));
-        setTotal(pages[0].total);
-        setPage(count);
-        if (reveal) {
-          revealHandled.current = true;
-          window.setTimeout(() => {
-            const el = document.querySelector(`[data-flip-id="${reveal}"]`);
-            if (el && version === requestVersion.current) flashThread(el);
-          }, 150);
-        }
-      } catch (error) {
-        if (version === requestVersion.current) setError(error instanceof Error ? error.message : '加载失败');
-      } finally {
-        if (version === requestVersion.current) setLoading(false);
-      }
-    },
-    [notify, query],
-  );
-
-  useEffect(() => {
-    setPage(1);
-    void loadPages(1, false, revealHandled.current ? null : revealId);
-    return () => {
-      requestVersion.current += 1;
-    };
-  }, [loadPages, revealId]);
-
-  const loadMore = useCallback(async () => {
-    if (more || loading || error || items.length >= total) return;
-    const next = page + 1;
-    const version = ++requestVersion.current;
-    setMore(true);
-    try {
-      const result = await api.fetchThreads({ ...query, page: next, pageSize: PAGE_SIZE });
-      if (version !== requestVersion.current) return;
-      setItems((prev) => [...prev, ...result.items]);
-      setTotal(result.total);
-      setPage(next);
-    } catch (err) {
-      if (version === requestVersion.current) setError(err instanceof Error ? err.message : '加载失败');
-    } finally {
-      if (version === requestVersion.current) setMore(false);
-    }
-  }, [items.length, loading, more, page, query, total, error]);
-
-  // 当前批次被黑名单全部隐藏时，仍须保留哨兵以加载下一页。
-  const sentinel = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const el = sentinel.current;
-    if (!el) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0]?.isIntersecting) void loadMore();
-      },
-      { rootMargin: '240px' },
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [loadMore]);
-
-  const lastPulse = useRef(taskPulse);
-  useEffect(() => {
-    if (taskPulse === lastPulse.current) return;
-    lastPulse.current = taskPulse;
-    void loadPages(page, true);
-  }, [loadPages, page, taskPulse]);
-
   const patch = (next: Partial<ThreadQuery>) => setQuery((prev) => ({ ...prev, ...next }));
-
-  const visible = items.filter((thread) => !isThreadBlocked(thread.threadId) && !isCookieBlocked(thread.cookie));
-  const hasMore = items.length < total;
 
   /** 更新：后台提交下载任务，不跳转，结果用 toast 提示 */
   const updateThread = async (threadId: number) => {
@@ -212,19 +124,29 @@ export function MobileHomePage() {
         {!loading && error && (
           <div className="empty">
             <p className="error-text">{error}</p>
-            <button className="btn" onClick={() => void loadPages(page)}>
+            <button className="btn" onClick={retry}>
               重新加载
             </button>
           </div>
         )}
+        {!loading && !error && first > 1 && (
+          <div className="m-toolbar" style={{ padding: 10 }}>
+            <button className="btn btn-sm" disabled={more} onClick={home}>
+              回到首页
+            </button>
+            <button className="btn btn-sm" disabled={more} onClick={previous}>
+              加载上一页
+            </button>
+            <span className="hint">从第 {first} 页开始</span>
+          </div>
+        )}
         {!loading && !error && !hasMore && visible.length === 0 && <div className="empty">没有匹配的串</div>}
         {!loading &&
-          !error &&
           visible.map((thread) => (
             <MobileThreadCard
               key={thread.threadId}
               thread={thread}
-              bookmarked={bookmarks.some((b) => b.threadId === thread.threadId)}
+              bookmarked={bookmarkedIds.has(thread.threadId)}
               onToggleBookmark={(id) => void toggleBookmark(id)}
               onMore={setActionThread}
               onBoardClick={(board) => patch({ board: query.board === board ? null : board })}
@@ -234,7 +156,17 @@ export function MobileHomePage() {
           ))}
         {!loading && !error && (visible.length > 0 || hasMore) && (
           <div className="m-load-more" ref={sentinel}>
-            {more ? '加载中…' : hasMore ? '滚到底部继续加载' : '没有更多了'}
+            {more ? (
+              '加载中…'
+            ) : manualMore ? (
+              <button className="btn btn-sm" onClick={loadMore}>
+                继续加载
+              </button>
+            ) : hasMore ? (
+              '滚到底部继续加载'
+            ) : (
+              '没有更多了'
+            )}
           </div>
         )}
       </div>
@@ -264,7 +196,7 @@ export function MobileHomePage() {
           </p>
           <div className="m-sheet-actions">
             <button onClick={() => void toggleBookmark(actionThread.threadId)}>
-              {bookmarks.some((b) => b.threadId === actionThread.threadId) ? '取消收藏' : '收藏此串'}
+              {bookmarkedIds.has(actionThread.threadId) ? '取消收藏' : '收藏此串'}
             </button>
             {canDownload && (
               <button

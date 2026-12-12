@@ -19,6 +19,7 @@ from app.db import SessionLocal, init_db  # noqa: E402
 from app.models import (  # noqa: E402
     DownloadTask,
     PendingCleanup,
+    PendingIndex,
     Post,
     PostBody,
     SysLog,
@@ -27,6 +28,7 @@ from app.models import (  # noqa: E402
     Thread,
     ThreadTag,
 )
+from app.services.search import note_content_change
 from app.settings import settings  # noqa: E402
 
 # 先删引用方，再删被引用方（SQLite 上外键未必开着级联）
@@ -34,6 +36,7 @@ TABLES = [
     ('thread_tag', ThreadTag),
     ('tag_registry', TagRegistry),
     ('pending_cleanup', PendingCleanup),
+    ('pending_index', PendingIndex),
     ('task_slot', TaskSlot),
     ('download_task', DownloadTask),
     ('sys_log', SysLog),
@@ -66,6 +69,7 @@ def main() -> int:
             print('\n这是预演。确认无误后加 --yes 执行。')
             return 0
 
+        note_content_change(db)
         for _name, model in TABLES:
             db.execute(delete(model))
         db.commit()
@@ -75,7 +79,7 @@ def main() -> int:
                 shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
 
     print('\n已清空内容数据。账号、设置、Cookie、收藏都保留。')
-    print('检索索引里可能还有这些串的残留，建议接着跑：python scripts/build_index.py --reset')
+    print('检索索引里可能还有这些串的残留，建议接着跑：python scripts/build_index.py')
     return 0
 
 

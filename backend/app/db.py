@@ -105,12 +105,12 @@ def add_missing_columns() -> list[str]:
     return added
 
 
-def repair_post_flags() -> int:
+def repair_post_flags(*, once: bool = False) -> int:
     """按 ID 重算派生字段 `is_po`，返回修正的楼层数（幂等）。
 
     同一串里显示 ID 与串首相同就是楼主。老库（早期版本或归档器写入的库）里 `is_po`
     可能整片为 false，用这条规则纯 SQL 补回，不必重新抓串。
-    先探一下有没有要改的：稳定状态下就省掉一次全表写。
+    仅升级时全量校验一次。外部直接写入旧数据后可由管理员强制重查。
     """
     from sqlalchemy import text
 
@@ -124,6 +124,15 @@ def repair_post_flags() -> int:
     conditions.append((match, True))
     fixed = 0
     with engine.begin() as connection:
+        if once:
+            # API、worker 和维护命令共用同一条完成记录。失败或中断会一同回滚。
+            mark = "INSERT INTO data_migration (name) VALUES ('po_exact_v1')"
+            if engine.dialect.name == 'mysql':
+                mark = mark.replace('INSERT INTO', 'INSERT IGNORE INTO')
+            else:
+                mark += ' ON CONFLICT (name) DO NOTHING'
+            if connection.execute(text(mark)).rowcount == 0:
+                return 0
         for predicate, target in conditions:
             where = (
                 "is_po <> :target AND cookie <> '' "
@@ -135,16 +144,26 @@ def repair_post_flags() -> int:
     return fixed
 
 
-def init_db() -> list[str]:
+def init_db(*, repair_flags: bool = False) -> list[str]:
     """建表（结构见 app/models.py）、补新增列、修正派生标记、创建 FTS5 虚拟表；返回本次改动。"""
-    from . import models  # noqa: F401  确保模型已注册
-    from .services.search import create_fts_table
+    from . import models
+    from .services.catalog import ensure_catalog
+    from .services.search import init_search
 
     Base.metadata.create_all(bind=engine)
     notes = [f'新增列 {name}' for name in add_missing_columns()]
-    fixed = repair_post_flags()
+    # create_all 不会给既有表补新索引。
+    models.TASK_NEWEST_INDEX.create(bind=engine, checkfirst=True)
+    fixed = repair_post_flags(once=not repair_flags)
     if fixed:
         notes.append(f'修正 {fixed} 个楼层的 PO 标记')
     with SessionLocal() as db:
-        create_fts_table(db)
+        # sqlite3 默认不为 DDL 隐式开事务。老库首次构建目录索引时必须原子提交。
+        if engine.dialect.name == 'sqlite':
+            from sqlalchemy import text
+
+            db.execute(text('BEGIN IMMEDIATE'))
+        ensure_catalog(db)
+        db.commit()
+        init_search(db)
     return notes

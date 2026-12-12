@@ -139,6 +139,8 @@ def clean(db: Session) -> str:
     orphans_post = db.execute(
         delete(Post).where(~select(Thread.thread_id).where(Thread.thread_id == Post.thread_id).exists())
     ).rowcount
+    if orphans_body or orphans_post:
+        search.note_content_change(db)
     db.commit()
 
     freed = ''

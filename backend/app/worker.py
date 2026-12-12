@@ -31,7 +31,14 @@ def _run_images_task(db: Session, task: queue_service.QueuedTask) -> None:
         write_log(db, 'error', 'images', f'任务 {task_id} 失败：提交者 {task.submitted_by} 未导入 Cookie')
         return
 
+    last_report = 0.0
+
     def report(done: int, total: int) -> None:
+        nonlocal last_report
+        now = time.monotonic()
+        if 1 < done < total and now - last_report < 0.5:
+            return
+        last_report = now
         queue_service.set_progress(db, task_id, done, total, f'图片 {done}/{total} 张')
 
     try:
@@ -67,6 +74,7 @@ def _run_task(db: Session, task: queue_service.QueuedTask) -> None:
         write_log(db, 'error', 'download', f'任务 {task_id} 失败：提交者 {task.submitted_by} 未导入 Cookie')
         return
     # 下载前预检登录态，避免白跑一场
+    db.commit()
     ok, reason = cookie_service.verify_cookie(cookie)
     if not ok:
         queue_service.set_status(db, task_id, 'failed', f'Cookie 校验未通过：{reason}')
@@ -95,6 +103,7 @@ def _run_task(db: Session, task: queue_service.QueuedTask) -> None:
             if now - cancel_state['checked_at'] < 1.0:
                 return bool(cancel_state['cancelling'])
             cancel_state['cancelling'] = queue_service.is_cancelling(db, task_id)
+            db.commit()
             cancel_state['checked_at'] = now
             return bool(cancel_state['cancelling'])
 
@@ -144,7 +153,9 @@ def _run_task(db: Session, task: queue_service.QueuedTask) -> None:
 
     queue_service.set_status(db, task_id, 'indexing')
     try:
-        indexed = search_service.index_thread(db, result.thread_id)
+        indexed = search_service.index_thread(
+            db, result.thread_id, changed_ids=result.changed_ids, revision=result.revision
+        )
     except Exception as exc:  # noqa: BLE001
         db.rollback()
         queue_service.set_status(db, task_id, 'index_failed', f'索引失败（{type(exc).__name__}），请重试')

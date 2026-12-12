@@ -7,11 +7,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import Select, String, and_, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, lazyload
 
 from ..models import Post, PostBody, PostBookmark, TagRegistry, Thread, ThreadTag
 from ..schemas import PostBookmarkOut, PostOut, TagOut, TagVocabulary, ThreadOut
 from .auth import now_ts
+from .catalog import matching_heads
 from .search import query_terms
 
 # 排序字段 + 是否倒序；串号是同值时的次级排序，保证分页与「第几条」一致
@@ -48,13 +49,16 @@ def _excerpt(content: str, limit: int = 90) -> str:
     return re.sub(r'\s+', ' ', content or '').strip()[:limit]
 
 
-def thread_out(thread: Thread, op: PostBody, tags: list[TagOut]) -> ThreadOut:
-    title = (op.title or '').strip() if op else ''
-    if not title and op and op.content:
-        for line in op.content.splitlines():
-            if line.strip():
-                title = line.strip()[:40]
-                break
+def thread_title(thread_id: int, title: str | None, content: str | None) -> str:
+    if title and title.strip():
+        return title.strip()
+    for line in (content or '').splitlines():
+        if line.strip():
+            return line.strip()[:40]
+    return f'No.{thread_id}'
+
+
+def thread_out(thread: Thread, op: PostBody | None, tags: list[TagOut]) -> ThreadOut:
     return ThreadOut(
         thread_id=thread.thread_id,
         board=thread.board,
@@ -65,7 +69,7 @@ def thread_out(thread: Thread, op: PostBody, tags: list[TagOut]) -> ThreadOut:
         installment=float(thread.installment) if thread.installment is not None else None,
         created_at=thread.created_at,
         updated_at=thread.updated_at,
-        title=title or f'No.{thread.thread_id}',
+        title=thread_title(thread.thread_id, op.title if op else None, op.content if op else None),
         excerpt=_excerpt(op.content if op else ''),
         img=(op.img if op else None),
         tags=tags,
@@ -90,7 +94,7 @@ def _tags_by_thread(db: Session, thread_ids: list[int]) -> dict[int, list[TagOut
     return result
 
 
-def thread_conditions(query: ThreadQuery) -> list[Any]:
+def thread_conditions(query: ThreadQuery, dialect: str = '') -> list[Any]:
     """目录筛选条件，全部落在 `thread` 表上（关键词/标签走 IN 子查询）。
 
     这样分页和计数都不必 join `post_body`——深分页时那个 join 会把 198 万行的正文表扫一遍。
@@ -107,12 +111,7 @@ def thread_conditions(query: ThreadQuery) -> list[Any]:
         like = f'%{term}%'
         conditions.append(
             or_(
-                Thread.thread_id.in_(
-                    select(PostBody.thread_id).where(
-                        PostBody.id == PostBody.thread_id,
-                        or_(PostBody.title.like(like), PostBody.content.like(like)),
-                    )
-                ),
+                Thread.thread_id.in_(matching_heads(term, dialect)),
                 Thread.thread_id.in_(
                     select(ThreadTag.thread_id)
                     .join(TagRegistry, TagRegistry.tag_id == ThreadTag.tag_id)
@@ -147,18 +146,22 @@ def thread_conditions(query: ThreadQuery) -> list[Any]:
     return conditions
 
 
-def build_thread_query(query: ThreadQuery) -> Select:
+def build_thread_query(query: ThreadQuery, dialect: str = '') -> Select:
     """目录分页查询：只查 `thread` 表，页内串首正文由 `_op_bodies()` 按 id 另取。"""
     column, desc = sort_clause(query.sort)
     return (
         select(Thread)
-        .where(*thread_conditions(query))
+        .options(lazyload(Thread.tags))
+        .where(*thread_conditions(query, dialect))
         .order_by(column.desc() if desc else column.asc(), Thread.thread_id.desc())
     )
 
 
 def count_threads(db: Session, query: ThreadQuery) -> int:
-    return int(db.scalar(select(func.count()).select_from(Thread).where(*thread_conditions(query))) or 0)
+    return int(
+        db.scalar(select(func.count()).select_from(Thread).where(*thread_conditions(query, db.get_bind().dialect.name)))
+        or 0
+    )
 
 
 def _op_bodies(db: Session, thread_ids: list[int]) -> dict[int, PostBody]:
@@ -172,10 +175,19 @@ def _op_bodies(db: Session, thread_ids: list[int]) -> dict[int, PostBody]:
 
 
 def list_threads(db: Session, query: ThreadQuery) -> tuple[list[ThreadOut], int]:
-    total = count_threads(db, query)
-    threads = db.scalars(
-        build_thread_query(query).limit(query.page_size).offset((query.page - 1) * query.page_size)
-    ).all()
+    stmt = (
+        build_thread_query(query, db.get_bind().dialect.name)
+        .limit(query.page_size)
+        .offset((query.page - 1) * query.page_size)
+    )
+    if query_terms(query.keyword or ''):
+        # 关键词候选只计算一次。越界空页没有窗口计数，才单独补查。
+        rows = db.execute(stmt.add_columns(func.count().over())).all()
+        threads = [row[0] for row in rows]
+        total = rows[0][1] if rows else (count_threads(db, query) if query.page > 1 else 0)
+    else:
+        total = count_threads(db, query)
+        threads = db.scalars(stmt).all()
     ids = [thread.thread_id for thread in threads]
     bodies = _op_bodies(db, ids)
     tag_map = _tags_by_thread(db, ids)
@@ -188,7 +200,7 @@ def thread_position(db: Session, query: ThreadQuery, thread_id: int) -> int | No
 
     目录页「在目录显示」用它算出该翻到第几页，不用把结果筛成一个串。
     """
-    row = db.execute(build_thread_query(query).where(Thread.thread_id == thread_id)).first()
+    row = db.execute(build_thread_query(query, db.get_bind().dialect.name).where(Thread.thread_id == thread_id)).first()
     if row is None:
         return None
     column, desc = sort_clause(query.sort)
@@ -197,13 +209,20 @@ def thread_position(db: Session, query: ThreadQuery, thread_id: int) -> int | No
         column > target if desc else column < target,
         and_(column == target, Thread.thread_id > thread_id),
     )
-    stmt = build_thread_query(query).where(before)
-    return int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+    return int(
+        db.scalar(
+            select(func.count())
+            .select_from(Thread)
+            .where(*thread_conditions(query, db.get_bind().dialect.name), before)
+        )
+        or 0
+    )
 
 
 def get_thread(db: Session, thread_id: int) -> ThreadOut | None:
     row = db.execute(
         select(Thread, PostBody)
+        .options(lazyload(Thread.tags))
         .join(PostBody, and_(PostBody.thread_id == Thread.thread_id, PostBody.id == Thread.thread_id))
         .where(Thread.thread_id == thread_id)
     ).first()
@@ -239,6 +258,8 @@ def list_posts(
     paging_mode: str = 'island',
     keyword: str | None = None,
     po_only: bool = False,
+    *,
+    count_pages: bool = True,
 ) -> tuple[list[PostOut], int, int]:
     """返回 (items, total, page_count)；分页语义见 docs/contract.md。"""
     conditions = [Post.thread_id == thread_id]
@@ -260,8 +281,10 @@ def list_posts(
     if paging_mode == 'island' and not filtered:
         page_conditions.append(or_(Post.page_num == page, and_(page == 1, Post.page_num == 0)))
         limit, offset = None, None
-        island_page_count = int(db.scalar(select(func.max(Post.page_num)).where(Post.thread_id == thread_id)) or 0)
-        page_count = max(1, island_page_count)
+        page_count = 0
+        if count_pages:
+            island_page_count = int(db.scalar(select(func.max(Post.page_num)).where(Post.thread_id == thread_id)) or 0)
+            page_count = max(1, island_page_count)
     else:
         limit, offset = page_size, (page - 1) * page_size
         page_count = max(1, -(-total // page_size))
@@ -276,6 +299,18 @@ def list_posts(
         stmt = stmt.limit(limit).offset(offset)
     rows = db.execute(stmt).all()
     return [_post_out(p, b) for p, b in rows], int(total), page_count
+
+
+def export_posts(db: Session, thread_id: int) -> list[PostOut]:
+    """流式读取整串，避免导出时计数和同时保留所有 ORM 实例。"""
+    stmt = (
+        select(Post, PostBody)
+        .join(PostBody, and_(PostBody.thread_id == Post.thread_id, PostBody.id == Post.id))
+        .where(Post.thread_id == thread_id)
+        .order_by(Post.id)
+        .execution_options(yield_per=500)
+    )
+    return [_post_out(post, body) for post, body in db.execute(stmt)]
 
 
 def get_post(db: Session, post_id: int) -> PostOut | None:
@@ -353,6 +388,7 @@ def list_post_bookmarks(db: Session, user_id: int, thread_id: int | None = None)
     titles: dict[int, str] = {}
     for thread, body in db.execute(
         select(Thread, PostBody)
+        .options(lazyload(Thread.tags))
         .join(PostBody, and_(PostBody.thread_id == Thread.thread_id, PostBody.id == Thread.thread_id))
         .where(Thread.thread_id.in_(thread_ids))
     ).all():

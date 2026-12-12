@@ -7,7 +7,7 @@
 #
 # 与 compose.yaml（服务器形态：PostgreSQL + Manticore）的区别只在这两个数据层：
 #   - 关系库：SQLite 单文件（挂在 appdata 卷里）
-#   - 检索引擎：SQLite FTS5（trigram，中文按 ≥3 字子串命中）
+#   - 检索引擎：SQLite FTS5（trigram 和短词字符索引）
 #
 # ⚠️ SQLite 是单写者：api 与 worker 两个进程共用一个库文件时靠 WAL + 忙等兜底，
 #    单人/小圈子够用；多人使用请用 compose.yaml 那套。
@@ -17,6 +17,7 @@ name: xdnmb-reader-local
 x-local-env: &local-env
   THREAD_READER_DB_URL: sqlite:////app/backend/data/app.db
   THREAD_READER_SEARCH_BACKEND: fts5
+  THREAD_READER_SEARCH_FALLBACK_MAX_POSTS: ${THREAD_READER_SEARCH_FALLBACK_MAX_POSTS:-50000}
   THREAD_READER_SESSION_TTL: "43200"
   THREAD_READER_COOKIE_SECURE: ${THREAD_READER_COOKIE_SECURE:-false}
   # 首次启动创建 admin 的口令（不设则为 admin）

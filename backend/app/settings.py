@@ -60,6 +60,7 @@ class Settings(BaseSettings):
     manticore_url: str = 'http://127.0.0.1:9308'
     manticore_index: str = 'xdnmb_posts'
     manticore_timeout: float = 10.0
+    search_fallback_max_posts: int = 50000  # 超出后不执行全库 LIKE，设为 0 关闭回退
 
     # 首次启动创建的管理员口令
     admin_password: str = 'admin'

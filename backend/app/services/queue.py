@@ -239,7 +239,7 @@ def list_tasks(db: Session, limit: int = 100, since: int | None = None, kind: st
         stmt = stmt.where(DownloadTask.submitted_at >= since)
     if kind in TASK_KINDS:
         stmt = stmt.where(DownloadTask.status.in_(TASK_KINDS[kind]))
-    return list(db.scalars(stmt.order_by(DownloadTask.submitted_at.desc()).limit(limit)))
+    return list(db.scalars(stmt.order_by(DownloadTask.submitted_at.desc(), DownloadTask.task_id.desc()).limit(limit)))
 
 
 def ahead_of(db: Session, task: DownloadTask) -> int:
@@ -347,13 +347,12 @@ def claim_next(db: Session, kind: str | None = None) -> QueuedTask | None:
 
 
 def set_progress(db: Session, task_id: str, page: int, total_pages: int, message: str | None = None) -> None:
-    task = db.get(DownloadTask, task_id)
-    if task is None:
-        return
-    task.page = page
-    task.total_pages = total_pages or task.total_pages
+    fields = {'page': page}
+    if total_pages:
+        fields['total_pages'] = total_pages
     if message:
-        task.message = message
+        fields['message'] = message
+    db.execute(update(DownloadTask).where(DownloadTask.task_id == task_id).values(**fields))
     db.commit()
 
 

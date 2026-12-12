@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from ..models import AppUser, UserCookie
@@ -129,11 +130,17 @@ def verify_saved(db: Session, user: AppUser) -> CookieStatus:
         row.verified_at = now_ts()
         db.commit()
         return status_of(db, user)
-    ok, message = verify_cookie(plain)
-    row.verified_at = now_ts()
-    row.verify_ok = ok
-    row.last_error = None if ok else message
+    # 外部验证期间用户可能换了 Cookie。只更新本次实际验证过的那一版。
+    ciphertext = row.ciphertext
     db.commit()
+    ok, message = verify_cookie(plain)
+    db.execute(
+        update(UserCookie)
+        .where(UserCookie.user_id == user.user_id, UserCookie.ciphertext == ciphertext)
+        .values(verified_at=now_ts(), verify_ok=ok, last_error=None if ok else message)
+    )
+    db.commit()
+    db.expire_all()
     return status_of(db, user)
 
 
