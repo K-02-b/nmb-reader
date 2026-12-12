@@ -130,9 +130,7 @@ sudo -u postgres createdb -O xdnmb xdnmb
 wget -4 https://repo.manticoresearch.com/manticore-repo.noarch.deb
 sudo dpkg -i manticore-repo.noarch.deb && sudo apt update && sudo apt install -y manticore
 
-# 3) 建 Manticore 表：中文按单字切分，任意子串都能命中
-curl -s -X POST 'http://127.0.0.1:9308/sql?mode=raw' --data-urlencode \
-  "query=CREATE TABLE IF NOT EXISTS xdnmb_posts (content text, thread_id bigint, post_id bigint) ngram_len='1' ngram_chars='cjk' charset_table='non_cjk'"
+# 3) 确认 Manticore 的 9308 端口可用，阅读器在构建索引时自动建表
 
 # 4) .env
 # THREAD_READER_DB_URL=postgresql+psycopg://xdnmb:xdnmb@127.0.0.1:5432/xdnmb
@@ -141,7 +139,7 @@ curl -s -X POST 'http://127.0.0.1:9308/sql?mode=raw' --data-urlencode \
 
 # 5) 建表、推索引
 .venv/bin/python scripts/init_db.py              # 建表 + 建管理员
-.venv/bin/python scripts/build_index.py --reset  # 清空并重建 Manticore 索引
+.venv/bin/python scripts/build_index.py          # 构建 Manticore 索引，中断后重跑可续建
 ```
 
 验证：
@@ -155,8 +153,10 @@ curl -s localhost:8080/api/search/status
 
 - `thread_tag.single_type` 生成列用 **STORED**（PG 不支持 VIRTUAL），三种库通用
 - 备份/恢复接口只覆盖 SQLite；PG 请用 `pg_dump`（调用会返回 `501 BACKUP_UNSUPPORTED`，不会静默失败）
-- Manticore 挂掉时检索自动退回 `LIKE` 并写 warn 日志，阅读页不会整体不可用
-- 用 `scripts/build_index.py --reset` 重建，避免残留旧文档
+- Manticore 故障时，只有小库会回退到 `LIKE`。环境变量 `THREAD_READER_SEARCH_FALLBACK_MAX_POSTS`
+  默认 50,000 楼，设为 0 关闭回退。超限时全文接口返回 503，仍可阅读和查目录。
+- 首次建串首索引会占用写锁，大库建议在维护窗口运行。重建全文索引需预留新旧两份的空间。
+  如果临时索引损坏，执行 `scripts/build_index.py --reset` 放弃断点。数量校验通过后才会切换和清理旧表。
 
 ## 8. 可选：MySQL
 

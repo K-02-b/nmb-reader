@@ -39,7 +39,7 @@
 - **手机端**：`/m/...` 是独立的一套页面骨架（顶栏 + 底部标签栏 + 底部抽屉），目录、阅读、串内检索、书签、
   设置、管理页六个标签页都齐；接口层、SSE 任务推送与展示组件与电脑端共用同一份代码。
   手机首次访问按 UA / 屏宽自动进手机端，两端顶栏都能手动切换并把选择记在本地
-- **检索**：全文检索（FTS5 trigram 或 Manticore ngram+CJK）、板块/标签/类型/系列/状态/串号筛选、命中结果分页；
+- **检索**：全文检索（FTS5 字符与 trigram 索引或 Manticore ngram+CJK）、板块/标签/类型/系列/状态/串号筛选、命中结果分页；
   检索词按空格分词（各词都要出现），英文双引号内的整段完全匹配；命中数超过上限会明确提示被截断；
   命中列表不放图，正文占固定高度、可展开收起
 - **导出**：Word（.docx）/ PDF，可选是否内嵌图片与图片质量；排版复用姊妹项目
@@ -150,7 +150,26 @@ curl -s -b /tmp/xdnmb.jar localhost:8080/api/search/status
 ### 升级与回归测试
 
 升级前备份数据库、图片目录和原有 `secret.key`。API 和 worker 使用同一版代码和同一加密密钥，重建前端后一起更新。
-启动时会自动补建 `task_slot` 和 `pending_cleanup` 两张表。请勿用 `--reset` 升级。原先使用数据目录密钥的部署请继续沿用原密钥。
+请勿用 `make init-db ARGS="--reset"` 升级，这会清空业务数据。原先使用数据目录密钥的部署请继续沿用原密钥。
+
+首次启动会补表、校验楼主标记，并在 SQLite 或 PostgreSQL 上建立串首索引。大库建议在维护窗口升级，
+预留目录索引的构建时间以及新旧两份全文索引并存的空间。请等 API 完成初始化再启动独立 worker。
+
+| 部署方式 | 更新后执行一次 |
+| --- | --- |
+| 本机直跑 | `make init-db && make build-index` |
+| SQLite 容器 | `make init-local` |
+| PostgreSQL 容器 | `make init-compose` |
+
+重建期间可以继续使用旧索引。再次运行同一命令会从断点接着建，重放期间发生的修改，核对总楼数后切换。
+SQLite 旧库在切换后才能使用新的短词索引，Manticore 旧表在切换成功后才会清理。
+如临时索引损坏，本机执行 `make build-index ARGS="--reset"` 可从头重建临时索引，线上索引仍保留至切换。
+只修一串可用 `make build-index ARGS="--thread 59775198"`。若在升级后绕过阅读器直接导入旧数据，
+执行 `make init-db ARGS="--repair-post-flags"` 重查楼主标记，再重建全文索引。
+
+全文索引故障时，默认仅对不超过 50,000 楼的库回退到 `LIKE`。超过上限时全文接口返回
+`503 SEARCH_UNAVAILABLE`，目录与阅读仍可用。环境变量 `THREAD_READER_SEARCH_FALLBACK_MAX_POSTS`
+可调整上限，设为 `0` 关闭回退。更多细节见[架构说明](docs/architecture.md)。
 
 在已安装后端依赖的环境中运行以下命令。测试使用临时 SQLite 和模拟页面，无需真实 Cookie。
 

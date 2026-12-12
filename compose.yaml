@@ -17,7 +17,9 @@ x-app-env: &app-env
   THREAD_READER_DB_URL: postgresql+psycopg://xdnmb:${POSTGRES_PASSWORD:-xdnmb}@db:5432/xdnmb
   # 检索引擎
   THREAD_READER_SEARCH_BACKEND: manticore
+  THREAD_READER_SEARCH_FALLBACK_MAX_POSTS: ${THREAD_READER_SEARCH_FALLBACK_MAX_POSTS:-50000}
   THREAD_READER_MANTICORE_URL: http://search:9308
+  THREAD_READER_MANTICORE_TIMEOUT: ${THREAD_READER_MANTICORE_TIMEOUT:-10}
   # 会话（HTTPS 下务必设成 true）
   THREAD_READER_SESSION_TTL: "43200"
   THREAD_READER_COOKIE_SECURE: ${THREAD_READER_COOKIE_SECURE:-false}
@@ -54,14 +56,15 @@ x-app-build: &app-build
 x-app-depends: &app-depends
   db:
     condition: service_healthy
-  # 检索引擎只等「启动」而不是 healthy：Manticore 没起来时应用会自动退化成 LIKE 检索，
-  # 不该因为健康检查写法差异把整个栈卡住（表结构由 app 首次写入时 CREATE IF NOT EXISTS）
+  # 检索引擎启动较慢时仍可阅读。全文搜索只在小库回退到 LIKE。
   search:
     condition: service_started
 
 services:
   db:
     image: postgres:16-alpine
+    # 大表并行维护时按需使用共享内存。
+    shm_size: 512m
     environment:
       POSTGRES_USER: xdnmb
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-xdnmb}

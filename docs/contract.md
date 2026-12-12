@@ -60,7 +60,14 @@ interface Session { userId: number; username: string; group: 'admin' | 'editor' 
 
 `keyword` 的写法（全文检索、串内检索、目录筛选共用一套规则）：空白分词，词与词之间是 AND
 （各词都要出现）；英文双引号内的整段算一个词、要求完全匹配（`"B事 量化"` 与 `B事 量化` 结果不同）；
-落单的 `"` 当普通字符，最多 8 个词。全文检索里短于 3 字的词走 LIKE，其余走 FTS5。
+落单的 `"` 当普通字符，最多 8 个词。
+SQLite 全文检索中，所有词长度至少为 3 时走 trigram 字面匹配并按相关性排序。
+含短词时先查字符索引，再以 `LIKE` 复核全部词，最后按楼号倒序截断，保留原有的 `%` 和 `_` 通配符语义。
+Manticore 按相关性降序返回，同分时按楼号降序排列。
+
+全文后端不可用、旧 SQLite 库尚无短词索引或短词查询只有通配符时，允许小库回退到 `LIKE`。
+超过 `THREAD_READER_SEARCH_FALLBACK_MAX_POSTS`（默认 50,000 楼）或设为 0 时，
+接口返回 HTTP 503 和 `{"code":"SEARCH_UNAVAILABLE","detail":"…"}`，前端应提示稍后重试。
 
 ## 下载队列（需 `thread.download`）
 
