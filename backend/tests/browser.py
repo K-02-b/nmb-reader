@@ -154,3 +154,75 @@ class BrowserTests(unittest.TestCase):
                     expect(page.get_by_role('link', name='新标签页').first).to_have_attribute(
                         'href', '/m/t/1000?post=1031'
                     )
+
+    def test_mobile_deep_jump_bounded_requests_and_retry(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        page = self.open(True)
+        api = page.context.request
+        template = api.get('/api/threads?pageSize=10').json()['items'][0]
+        calls = []
+
+        def fetch(route):
+            n = int(parse_qs(urlsplit(route.request.url).query)['page'][0])
+            calls.append(n)
+            if calls == [20000, 19999]:
+                route.fulfill(status=503, json={'detail': '测试离线'})
+                return
+            items = [{**template, 'threadId': 200001 - 10 * (n - 1) - k} for k in range(1, 11)]
+            route.fulfill(json={'page': n, 'pageSize': 10, 'total': 200000, 'items': items})
+
+        page.route('**/api/threads?*', fetch)
+        page.route('**/api/threads/1/position?*', lambda r: r.fulfill(json={'index': 199999, 'page': 20000}))
+        page.goto('/m/home?thread=1')
+        rows = page.locator('.m-thread')
+        expect(rows).to_have_count(10)
+        expect(rows.last).to_have_attribute('data-flip-id', '1')
+        self.assertEqual(calls, [20000])
+        page.get_by_role('button', name='加载上一页').click()
+        page.get_by_role('button', name='重新加载').click()
+        expect(rows).to_have_count(20)
+        self.assertEqual(calls, [20000, 19999, 19999])
+        for n in range(19998, 19993, -1):
+            page.get_by_role('button', name='加载上一页').click()
+            expect(rows.first).to_have_attribute('data-flip-id', str(200010 - 10 * n))
+        expect(rows).to_have_count(50)
+        page.get_by_role('button', name='回到首页').click()
+        expect(rows.first).to_have_attribute('data-flip-id', '200000')
+        self.assertEqual(calls[-1], 1)
+        self.assertLessEqual(len(calls), 10)
+
+        # 已点回首页，清空或调整关键词时不应再次定位 URL 里的旧串号。
+        field = page.get_by_placeholder('搜标题 / 摘要 / 标签')
+        for kw in ['甲', '乙']:
+            with page.expect_request('**/api/threads?*'):
+                field.fill(kw)
+            expect(rows.first).to_have_attribute('data-flip-id', '200000')
+            self.assertEqual(calls[-1], 1)
+
+    def test_mobile_auto_load_stops_when_window_is_hidden(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        page = self.open(True)
+        api = page.context.request
+        self.assertTrue(api.put('/api/settings', data={'blacklistCookies': ['Hidden']}).ok)
+        self.addCleanup(api.put, '/api/settings', data={'blacklistCookies': []})
+        template = api.get('/api/threads?pageSize=10').json()['items'][0]
+        calls = []
+
+        def fetch(route):
+            n = int(parse_qs(urlsplit(route.request.url).query)['page'][0])
+            calls.append(n)
+            items = [
+                {**template, 'threadId': 10 * n + k, 'cookie': 'Hidden' if n <= 5 else 'Visible'} for k in range(10)
+            ]
+            route.fulfill(json={'page': n, 'pageSize': 10, 'total': 200000, 'items': items})
+
+        page.route('**/api/threads?*', fetch)
+        page.goto('/m/home')
+        button = page.get_by_role('button', name='继续加载')
+        expect(button).to_be_visible()
+        self.assertEqual(calls, [1, 2, 3, 4, 5])
+        button.click()
+        expect(page.locator('.m-thread')).to_have_count(10)
+        self.assertEqual(calls, [1, 2, 3, 4, 5, 6])

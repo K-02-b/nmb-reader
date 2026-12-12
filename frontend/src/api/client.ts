@@ -99,10 +99,11 @@ export const api = {
     }),
 
   // 串与楼层
-  fetchThreads: (query: ThreadQuery) => request<Paged<Thread>>(`/api/threads?${queryString(query)}`),
+  fetchThreads: (query: ThreadQuery, signal?: AbortSignal) =>
+    request<Paged<Thread>>(`/api/threads?${queryString(query)}`, { signal }),
   /** 这个串在当前筛选与排序下排第几条（「在目录显示」用） */
-  threadPosition: (threadId: number, query: ThreadQuery) =>
-    request<{ index: number; page: number }>(`/api/threads/${threadId}/position?${queryString(query)}`),
+  threadPosition: (threadId: number, query: ThreadQuery, signal?: AbortSignal) =>
+    request<{ index: number; page: number }>(`/api/threads/${threadId}/position?${queryString(query)}`, { signal }),
   fetchThread: (threadId: number, signal?: AbortSignal) => request<Thread>(`/api/threads/${threadId}`, { signal }),
   fetchTagVocabulary: () => request<TagVocabulary>('/api/tags'),
   fetchPosts: (
