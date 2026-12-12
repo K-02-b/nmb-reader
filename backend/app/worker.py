@@ -8,10 +8,10 @@ import time
 
 from sqlalchemy.orm import Session
 
-from .db import SessionLocal, init_db
+from .db import SessionLocal, init_db, managed_session
 from .services import cookies as cookie_service
 from .services import images as image_service
-from .services import nmb_parse
+from .services import maintenance, nmb_parse
 from .services import prefs as prefs_service
 from .services import queue as queue_service
 from .services import search as search_service
@@ -37,11 +37,15 @@ def _run_images_task(db: Session, task: queue_service.QueuedTask) -> None:
     try:
         saved, total = image_service.fetch_thread_images_progress(db, task.thread_id, cookie=cookie, on_progress=report)
     except Exception as exc:  # noqa: BLE001 - 兜底，别让 worker 崩掉
+        db.rollback()
         queue_service.set_status(db, task_id, 'images_failed', f'图片本地化异常：{exc}')
         write_log(db, 'error', 'images', f'任务 {task_id} 图片本地化异常：{exc}')
         return
 
     queue_service.set_progress(db, task_id, saved, total)
+    if saved < total:
+        queue_service.set_status(db, task_id, 'images_failed', f'已保存 {saved}/{total} 张图片，请重试')
+        return
     queue_service.set_status(db, task_id, 'images_done', f'完成：本地化 {saved}/{total} 张图片')
     write_log(db, 'info', 'images', f'任务 {task_id} 完成 No.{task.thread_id} 图片本地化（{saved}/{total}）')
 
@@ -119,15 +123,21 @@ def _run_task(db: Session, task: queue_service.QueuedTask) -> None:
         return
 
     total_pages = int(payload['thread']['pageCount'])
-    queue_service.set_status(db, task_id, 'downloaded', f'下载完成：{payload["thread"]["replies"]} 楼')
+    if not queue_service.advance_download(
+        db, task_id, 'downloading', 'downloaded', f'下载完成：{payload["thread"]["replies"]} 楼'
+    ):
+        return
     queue_service.set_progress(db, task_id, total_pages, total_pages)
 
-    queue_service.set_status(db, task_id, 'writing')
+    if not queue_service.advance_download(db, task_id, 'downloaded', 'writing', '正在写入'):
+        return
     try:
-        result = import_thread_payload(db, payload, replace=task.replace)
+        result = import_thread_payload(db, payload, replace=task.replace, index=False)
     except Exception as exc:  # noqa: BLE001
-        queue_service.set_status(db, task_id, 'write_failed', f'写库失败：{exc}')
-        write_log(db, 'error', 'download', f'任务 {task_id} 写库失败：{exc}')
+        db.rollback()
+        # SQL 异常可能包含完整正文和绑定参数，任务列表仅展示错误类型。
+        queue_service.set_status(db, task_id, 'write_failed', f'写库失败（{type(exc).__name__}），请重试')
+        write_log(db, 'error', 'download', f'任务 {task_id} 写库失败：{type(exc).__name__}')
         return
     queue_service.set_written(db, task_id, result.posts)
     queue_service.set_status(db, task_id, 'written', f'已入库 {result.posts} 楼')
@@ -136,8 +146,9 @@ def _run_task(db: Session, task: queue_service.QueuedTask) -> None:
     try:
         indexed = search_service.index_thread(db, result.thread_id)
     except Exception as exc:  # noqa: BLE001
-        queue_service.set_status(db, task_id, 'index_failed', f'索引失败：{exc}')
-        write_log(db, 'error', 'download', f'任务 {task_id} 索引失败：{exc}')
+        db.rollback()
+        queue_service.set_status(db, task_id, 'index_failed', f'索引失败（{type(exc).__name__}），请重试')
+        write_log(db, 'error', 'download', f'任务 {task_id} 索引失败：{type(exc).__name__}')
         return
 
     # 图片本地化单独排队，不阻塞下载队列；已经全在本地就不用排了
@@ -147,6 +158,7 @@ def _run_task(db: Session, task: queue_service.QueuedTask) -> None:
         try:
             queued_images = queue_service.enqueue_images(db, result.thread_id, task.submitted_by, missing)
         except Exception as exc:  # noqa: BLE001
+            db.rollback()
             write_log(db, 'warn', 'download', f'任务 {task_id} 排队图片任务失败：{exc}')
 
     tail = f'，已排队图片任务 {queued_images.task_id}' if queued_images else ''
@@ -154,13 +166,23 @@ def _run_task(db: Session, task: queue_service.QueuedTask) -> None:
     write_log(db, 'info', 'download', f'任务 {task_id} 完成 No.{result.thread_id}')
 
 
-def run_once(db: Session) -> bool:
+def run_once(db: Session, kind: str | None = None) -> bool:
     """取一个任务执行；没有任务返回 False。"""
-    task = queue_service.claim_next(db)
+    task = queue_service.claim_next(db, kind)
     if task is None:
+        if kind != queue_service.KIND_DOWNLOAD:
+            maintenance.retry_cleanup(db)
         return False
     log.info('claim task %s (No.%s, source=%s)', task.task_id, task.thread_id, task.source)
-    _run_task(db, task)
+    try:
+        _run_task(db, task)
+    except Exception:
+        # 例如进度写入或 Cookie 解密出错，也不能让活动任务悬空。
+        db.rollback()
+        with SessionLocal() as recovery:
+            failed = 'images_failed' if task.kind == queue_service.KIND_IMAGES else 'failed'
+            queue_service.set_status(recovery, task.task_id, failed, '任务异常中断，请重试')
+        raise
     return True
 
 
@@ -168,19 +190,32 @@ def worker_loop(stop_event: threading.Event | None = None, poll_seconds: float |
     poll = poll_seconds if poll_seconds is not None else settings.worker_poll_seconds
     init_db()
     with SessionLocal() as db:
+        queue_service.finalize_cancelling(db)
         requeued = queue_service.requeue_orphans(db)
         if requeued:
             log.warning('已把 %s 个中断的任务重新排队', requeued)
-    log.info('worker started (poll=%.1fs, source=%s)', poll, settings.db_url)
-    while not (stop_event and stop_event.is_set()):
-        with SessionLocal() as db:
+    log.info('worker started (poll=%.1fs, db=%s)', poll, settings.db_url.partition('://')[0])
+    stop = stop_event or threading.Event()
+
+    def consume(kind: str) -> None:
+        while not stop.is_set():
             try:
-                worked = run_once(db)
-            except Exception as exc:  # noqa: BLE001 - 单轮异常不影响下一轮
-                log.exception('worker 轮询异常：%s', exc)
+                with managed_session() as db:
+                    worked = run_once(db, kind)
+            except Exception:
+                log.exception('worker %s 轮询异常', kind)
                 worked = False
-        if not worked:
-            time.sleep(poll)
+            if not worked:
+                stop.wait(poll)
+
+    # 每类任务只启动一个消费者；重启恢复逻辑在两者启动之前只运行一次。
+    image_worker = threading.Thread(target=consume, args=(queue_service.KIND_IMAGES,), name='xdnmb-images', daemon=True)
+    image_worker.start()
+    try:
+        consume(queue_service.KIND_DOWNLOAD)
+    finally:
+        stop.set()
+        image_worker.join(timeout=5)
 
 
 def start_background_worker() -> threading.Event:

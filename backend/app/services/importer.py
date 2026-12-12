@@ -1,4 +1,4 @@
-"""数据导入：把抓取结果写入关系库；重复导入同一串会覆盖其 post / post_body / thread_tag。"""
+"""数据导入：把抓取结果写入关系库；全量替换楼层、增量更新统计，保留本地标签。"""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def _get_registry(db: Session, tag_type: str, tag_name: str) -> TagRegistry:
     return registry
 
 
-def import_thread_payload(db: Session, payload: dict, replace: bool = True) -> ImportResult:
+def import_thread_payload(db: Session, payload: dict, replace: bool = True, *, index: bool = True) -> ImportResult:
     """payload = {"thread": Thread, "posts": Post[]}；replace=False 时只 upsert 本次带来的楼层。"""
     thread_data = payload['thread']
     posts_data = payload['posts']
@@ -41,7 +41,9 @@ def import_thread_payload(db: Session, payload: dict, replace: bool = True) -> I
     if replace:
         db.execute(delete(PostBody).where(PostBody.thread_id == thread_id))
         db.execute(delete(Post).where(Post.thread_id == thread_id))
-        db.execute(delete(ThreadTag).where(ThreadTag.thread_id == thread_id))
+        # 普通刷新不带标签，保留用户在本地维护的标签。
+        if thread_data.get('tags'):
+            db.execute(delete(ThreadTag).where(ThreadTag.thread_id == thread_id))
         db.flush()
 
     image_count = 0
@@ -62,10 +64,10 @@ def import_thread_payload(db: Session, payload: dict, replace: bool = True) -> I
             content=raw.get('content') or '',
             img=raw.get('img'),
             img_source=raw.get('imgSource'),
-            title=raw.get('title'),
-            name=raw.get('name'),
+            title=(raw.get('title') or '')[:64] or None,
+            name=(raw.get('name') or '')[:64] or None,
         )
-        if body.img:
+        if body.img or body.img_source:
             image_count += 1
         db.merge(post)
         db.merge(body)
@@ -89,13 +91,17 @@ def import_thread_payload(db: Session, payload: dict, replace: bool = True) -> I
     existing_pages = int(thread.page_count or 0)
     new_pages = int(thread_data.get('pageCount') or 0)
     thread.page_count = new_pages if replace else max(existing_pages, new_pages)
-    existing_images = int(thread.image_count or 0)
-    new_images = int(thread_data.get('imageCount') or image_count)
-    thread.image_count = new_images if replace else max(existing_images, new_images)
     if not replace:
-        # 增量：按实际 post 数重算回复数
-        total_posts = db.scalar(select(func.count()).select_from(Post).where(Post.thread_id == thread_id)) or 0
-        thread.replies = int(total_posts) - 1
+        # Session 禁用 autoflush。先写入本批数据，再按整个串计算统计。
+        db.flush()
+        total_posts, image_count = db.execute(
+            select(
+                func.count(),
+                func.count(func.coalesce(func.nullif(PostBody.img, ''), func.nullif(PostBody.img_source, ''))),
+            ).where(PostBody.thread_id == thread_id)
+        ).one()
+        thread.replies = max(0, total_posts - 1)
+    thread.image_count = image_count
 
     tag_count = 0
     for tag in (thread_data.get('tags') or []) if replace else []:
@@ -115,13 +121,15 @@ def import_thread_payload(db: Session, payload: dict, replace: bool = True) -> I
 
     db.commit()
 
-    # 索引是派生数据，失败不影响入库
-    try:
-        from . import search as search_service
+    # Worker 会独立记录索引阶段及其成败。直接调用导入服务仍默认更新索引。
+    if index:
+        try:
+            from . import search as search_service
 
-        search_service.index_thread(db, thread_id)
-    except Exception as exc:  # noqa: BLE001
-        log.warning('index No.%s failed: %s', thread_id, exc)
+            search_service.index_thread(db, thread_id)
+        except Exception as exc:
+            db.rollback()
+            log.warning('index No.%s failed: %s', thread_id, exc)
 
     log.info('imported No.%s: %s posts / %s images / %s tags', thread_id, len(posts_data), image_count, tag_count)
     return ImportResult(thread_id=thread_id, posts=len(posts_data), images=image_count, tags=tag_count)

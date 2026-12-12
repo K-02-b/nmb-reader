@@ -119,18 +119,20 @@ export function HomePage() {
   const canManage = Boolean(session?.permissions.includes('thread.edit'));
   const canDownload = Boolean(session?.permissions.includes('thread.download'));
 
+  const requestVersion = useRef(0);
   /** silent=true 时不显示加载态，保留现有列表，只把顺序换掉（供 FLIP 动画用） */
   const load = useCallback(
     async (silent = false) => {
+      const version = ++requestVersion.current;
       if (!silent) setLoading(true);
       setError('');
       try {
         const result = await api.fetchThreads({ ...query, page, pageSize: PAGE_SIZE });
-        setData({ items: result.items, total: result.total });
+        if (version === requestVersion.current) setData({ items: result.items, total: result.total });
       } catch (e) {
-        setError(e instanceof Error ? e.message : '加载失败');
+        if (version === requestVersion.current) setError(e instanceof Error ? e.message : '加载失败');
       } finally {
-        if (!silent) setLoading(false);
+        if (version === requestVersion.current) setLoading(false);
       }
     },
     [page, query],
@@ -138,6 +140,9 @@ export function HomePage() {
 
   useEffect(() => {
     void load();
+    return () => {
+      requestVersion.current += 1;
+    };
   }, [load]);
 
   // 最近三次检索词与串内检索共用一份（按用户名存在浏览器本地）

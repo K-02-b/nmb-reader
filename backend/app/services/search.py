@@ -112,9 +112,11 @@ class Fts5Backend:
     def index_thread(self, db: Session, thread_id: int) -> int:
         if not self.available(db):
             return 0
-        self.drop_thread(db, thread_id)
+        # 同一事务替换本串索引，插入失败时可回滚到旧索引。
+        db.execute(text(f'DELETE FROM {FTS_TABLE} WHERE thread_id = :t'), {'t': thread_id})
         rows = db.execute(select(PostBody.id, PostBody.content).where(PostBody.thread_id == thread_id)).all()
         if not rows:
+            db.commit()
             return 0
         db.execute(
             text(f'INSERT INTO {FTS_TABLE} (content, thread_id, post_id) VALUES (:content, :thread_id, :post_id)'),
@@ -256,13 +258,13 @@ class ManticoreBackend:
         return written
 
     def drop_thread(self, db: Session, thread_id: int) -> None:
-        try:
-            self._post(
-                '/delete',
-                json_body={'index': self.index, 'query': {'equals': {'thread_id': int(thread_id)}}},
-            )
-        except Exception:  # noqa: BLE001 - 表不存在等情况忽略
-            return
+        self.ensure_table()
+        result = self._post(
+            '/delete',
+            json_body={'index': self.index, 'query': {'equals': {'thread_id': int(thread_id)}}},
+        )
+        if result.get('error'):
+            raise RuntimeError('Manticore 删除索引失败')
 
 
 def get_backend(db: Session | None = None) -> SearchBackend:

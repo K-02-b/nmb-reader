@@ -26,7 +26,7 @@ def main() -> int:
         init_db()
         Base.metadata.drop_all(bind=engine)
     notes = init_db()
-    print(f'✓ 建表完成：{settings.db_url}')
+    print(f'✓ 建表完成：{engine.dialect.name}')
     for note in notes:
         print(f'✓ {note}')
 

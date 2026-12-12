@@ -35,6 +35,7 @@ class RegisterIn(BaseModel):
 
 def _session_out(user: AppUser) -> SessionOut:
     return SessionOut(
+        user_id=user.user_id,
         username=user.username,
         group=user.group_name,
         permissions=auth_service.permissions_of(user.group_name),
@@ -71,7 +72,8 @@ def register(payload: RegisterIn, db: Session = Depends(get_db)) -> Response:
 def logout(request: Request, response: Response, db: Session = Depends(get_db)) -> Response:
     auth_service.destroy_session(db, request.cookies.get(settings.cookie_name))
     response.delete_cookie(settings.cookie_name, path='/')
-    return Response(status_code=204)
+    response.status_code = 204
+    return response
 
 
 @router.put('/password', response_model=SessionOut, summary='修改自己的登录密码')

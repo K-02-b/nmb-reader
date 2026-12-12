@@ -19,7 +19,7 @@
 | GET | `/api/auth/me` | → `Session`；未登录返回 `200 null`（前端启动时探一次，避免控制台刷 401） |
 
 ```ts
-interface Session { username: string; group: 'admin' | 'editor' | 'user'; permissions: Permission[] }
+interface Session { userId: number; username: string; group: 'admin' | 'editor' | 'user'; permissions: Permission[] }
 ```
 
 ## 串与楼层
@@ -31,6 +31,7 @@ interface Session { username: string; group: 'admin' | 'editor' | 'user'; permis
 | GET | `/api/threads/{threadId}/position` | 查询参数同 `/api/threads` → `{index, page, pageSize}`；这个串在当前筛选与排序下排第几条（目录页「在目录显示」用），不在结果里 → `404 THREAD_NOT_IN_LIST` |
 | GET | `/api/threads/{threadId}/posts` | `page, pageSize, pagingMode=island\|custom, keyword, poOnly` → `Paged<Post>` |
 | GET | `/api/posts/{postId}` | 跨串引用跳转用 → `Post` |
+| GET | `/api/posts/{postId}/position?pagingMode=&pageSize=&poOnly=` | 以阅读页相同的排序定位楼层，返回 `{threadId, page, poOnly}`。目标不属于楼主时返回 `poOnly=false` |
 | GET | `/api/tags` | 标签词汇表 → `{genre, series, status, installment, tags}`（均为 `string[]`），卷次按数值排序 |
 | PUT | `/api/threads/{threadId}/tags` | body `{tags: Tag[]}` → `Tag[]`（需 `thread.edit`） |
 | DELETE | `/api/threads/{threadId}` | `204`（需 `thread.edit`） |
@@ -66,12 +67,13 @@ interface Session { username: string; group: 'admin' | 'editor' | 'user'; permis
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/downloads?limit=&since=&status=&withAhead=` | → `DownloadTask[]`（含 `kind: download\|images`），所有登录用户可见全部任务；`since` 只返回该 Unix 秒之后提交的；`status` 取 `active`（进行中）/ `done`（已完成）/ `failed`（失败），状态归哪档由后端定义；`withAhead=true` 才算排队位置 `ahead`（一次算好整批，不是每个任务一条 COUNT）。前端只在首屏兜底、手动刷新与推送断开时用它 |
-| POST | `/api/downloads` | body `{threadId, source: XD, title?}` → `DownloadTask`；`threadId` 接受数字或 `No.59775198` 这类写法；串号非法 `BAD_THREAD_ID`，来源非 XD 或已有在跑的任务 `BAD_SOURCE` / `409 TASK_EXISTS` |
+| POST | `/api/downloads` | body `{threadId, source: XD, title?}` → `DownloadTask`；`threadId` 接受数字或 `No.59775198` 这类写法；串号范围为 1 至 2147483647，标题最长 255 字，越界返回 `422`。来源非 XD 或同串任务仍在进行时返回 `BAD_SOURCE` / `409 TASK_EXISTS` |
 | POST | `/api/downloads/{taskId}/cancel` | → `DownloadTask`；排队中直接置 `cancelled`，下载中置 `cancelling` 由 worker 在页边界终止；已完成 `409 TASK_FINISHED` |
-| POST | `/api/downloads/{taskId}/retry` | → `DownloadTask`，回到 `queued` |
+| POST | `/api/downloads/{taskId}/retry` | → `DownloadTask`，只有失败的任务可重试。与新提交共用去重检查，成功后回到 `queued` |
 | GET | `/api/downloads/stream?limit=&since=&status=&withAhead=` | SSE，任务状态实时推送。连上先发一次全量 `event: tasks`（最新 `limit` 条，默认 200、上限 500），之后只推变化：`event: patch` 是新增或字段有变化的任务（`page` / `written` / `message` / `ahead` 都算变化），`event: remove` 是离开推送窗口的 `taskId[]`。没有变化时不发数据，空闲时每 15 个 tick（约 45 秒）发一个 `event: ping` 数据心跳 —— 用事件而不是注释行，前端才能靠「多久没收到任何东西」判断半开连接；重连间隔用 `retry: 3000` 告知浏览器。前端全局只连一条（管理页与「任务结束」提示共用），不再定时 fetch |
 
-串已存在且来源为 XD 时自动降级为**增量更新**（只补最后一页及之后），任务 `message` 会注明。
+串已存在时自动增量更新，从最早的缺页或已保存的末页开始，补抓第 1 页以更新串首。开始写库后不再接受取消。
+每次 SSE 轮询都重新校验会话，查询结束即归还数据库连接。注销或会话失效会结束推送。
 
 ## 个人数据（任何登录用户）
 
@@ -89,6 +91,9 @@ interface Session { username: string; group: 'admin' | 'editor' | 'user'; permis
 | DELETE | `/api/threads/{threadId}/post-bookmarks/{postId}` | 取消一条楼层书签，`204` |
 | POST / DELETE | `/api/blacklist/cookies/{cookie}` | 饼干黑名单 |
 | POST / DELETE | `/api/blacklist/threads/{threadId}` | 串黑名单 |
+
+读取设置和收藏列表可以传查询参数 `expectedUserId`。保存设置只需提交修改过的字段，可在 JSON 中带上 `expectedUserId`。
+如果浏览器已经切换账号，服务端返回 `409 ACCOUNT_CHANGED`。删除串后，收藏和楼层书签会隐藏，重新下载同一内容后可再次显示。
 
 `fetchMaxPages` / `fetchConcurrency` 为 `null` 时用服务器默认值；填数字则夹到
 `[1, 服务器硬上限]`，**响应里返回实际生效值**（越界取边界，不报错）。只影响该用户自己提交的下载任务。
@@ -128,7 +133,8 @@ interface Session { username: string; group: 'admin' | 'editor' | 'user'; permis
 | POST | `/api/db/backup` \| `/api/db/restore` \| `/api/db/clean` | `db.manage` → `{message}` |
 
 备份与恢复只覆盖 SQLite；其他数据库返回 `501 BACKUP_UNSUPPORTED` / `RESTORE_UNSUPPORTED`。
-恢复后需要重启服务才能加载新数据。
+恢复接受 `{"name":"app-….db"}`，省略名称则取最新备份。校验通过且没有其他业务会话占用时，SQLite 通过备份 API 写回当前库。
+恢复成功后请刷新页面，必要时重新登录。数据库快照不包含图片文件和加密密钥，请单独备份数据目录。
 
 ## 错误码
 
@@ -153,6 +159,10 @@ interface Session { username: string; group: 'admin' | 'editor' | 'user'; permis
 | `IMAGE_NOT_FOUND` | 404 | 这一楼没有图片 |
 | `BAD_THREAD_ID` | 400 | 串号不合法，请输入纯数字的串号 |
 | `BAD_SOURCE` | 400 | 下载来源目前只支持 XD（X岛）；AWD / BOG 暂未接入 |
+| `ACCOUNT_CHANGED` | 409 | 登录账号已切换，请刷新页面 |
+| `TASK_CHANGED` / `TASK_NOT_RETRYABLE` | 409 | 任务状态已变化 / 只有失败任务可重试 |
+| `DB_BUSY` | 409 | 数据库正在使用或维护，请稍后重试 |
+| `INVALID_BACKUP` / `RESTORE_FAILED` | 400 | 备份校验失败 / SQLite 无法读取或恢复备份 |
 | `TASK_EXISTS` | 409 | 该串已有下载任务在进行中 |
 | `TASK_NOT_FOUND` / `TASK_FINISHED` / `TASK_NOT_CANCELLABLE` | 404 / 409 / 409 | 任务不存在 / 已完成无法取消 / 当前状态无法取消 |
 | `QR_DECODE_FAILED` | 400 | 二维码解析失败 |

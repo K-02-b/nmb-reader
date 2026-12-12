@@ -280,6 +280,25 @@ class DownloadTask(Base):
     __table_args__ = (Index('idx_task_status', 'status', 'submitted_at'),)
 
 
+class PendingCleanup(Base):
+    """已删除串的派生索引、图片清理记录，外部服务不可用时由 worker 重试。"""
+
+    __tablename__ = 'pending_cleanup'
+    thread_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    retry_at: Mapped[int] = mapped_column(Integer, nullable=False, default=0, index=True)
+
+
+class TaskSlot(Base):
+    """同一串和任务类型只有一个活动任务。独立建表，旧库可直接通过 create_all 升级。"""
+
+    __tablename__ = 'task_slot'
+
+    thread_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey('download_task.task_id', ondelete='CASCADE'), unique=True)
+    task: Mapped[DownloadTask] = relationship()
+
+
 class SysLog(Base):
     __tablename__ = 'sys_log'
 

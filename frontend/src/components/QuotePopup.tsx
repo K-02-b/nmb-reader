@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { api } from '../api/client';
+import { api, postImageUrl } from '../api/client';
 import type { Post } from '../api/types';
 import { renderPostBody } from './render';
 import { fmtIslandTime } from './format';
@@ -106,10 +106,10 @@ export function QuotePopup({ rootPostId, threadId, onGoToPost, onClose }: Props)
                 {referencedElsewhere && <span className="badge">链路中已出现（循环引用）</span>}
               </div>
               <div className="post-body">{renderPostBody(post.content, { onJump: push })}</div>
-              {post.img && (
+              {(post.img || post.imgSource) && (
                 <figure className="post-image">
-                  <a href={post.imgSource ?? post.img} target="_blank" rel="noreferrer">
-                    <img src={post.img} alt={`No.${post.id} 的附图`} loading="lazy" />
+                  <a href={postImageUrl(post)} target="_blank" rel="noreferrer">
+                    <img src={postImageUrl(post)} alt={`No.${post.id} 的附图`} loading="lazy" />
                   </a>
                   <figcaption>
                     {post.imgSource ? (

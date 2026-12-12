@@ -20,7 +20,7 @@ export interface Post {
   createdAt: number;
   /** post_body 表 */
   content: string;
-  /** 本地图片路径 */
+  /** 上游缩略图，本地路径由 postImageUrl 生成 */
   img?: string | null;
   /** 原图床链接，本地图缺失时回源 */
   imgSource?: string | null;
@@ -148,6 +148,7 @@ export interface DbStats {
 export type Permission = 'thread.download' | 'thread.edit' | 'user.manage' | 'db.manage' | 'log.view';
 
 export interface Session {
+  userId: number;
   username: string;
   group: UserGroup;
   permissions: Permission[];

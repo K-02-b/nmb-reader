@@ -29,7 +29,7 @@
 
 ### 功能
 
-- **下载**：提交串号排队 → 抓页 → 入库 → 建索引；连接复用 + 页并发（默认 4，可调）；增量更新只补新页；
+- **下载**：提交串号排队 → 抓页 → 入库 → 建索引；连接复用 + 页并发（默认 4，可调）；增量更新从缺页或末页开始；
   图片本地化是**独立任务**，不堵下载队列。来源目前只支持 **X岛（XD）**，AWD / BOG 尚未接入
 - **阅读**：按岛页码 / 每页固定条数分页、只看 Po（同串里与串首 ID 相同即楼主）、打开串自动回到上次读到的那一楼、
   引用预览（`>>No.123`、`>>123`、`No.123` 都能点开，可逐级往回看）、图片本地直出、暗色主题与亮度调节、收藏、屏蔽饼干/串
@@ -146,6 +146,29 @@ curl -s -b /tmp/xdnmb.jar localhost:8080/api/search/status
 浏览器打开 <http://127.0.0.1:8080>，用 `admin` 和你设的口令登录。
 
 ---
+
+### 升级与回归测试
+
+升级前备份数据库、图片目录和原有 `secret.key`。API 和 worker 使用同一版代码和同一加密密钥，重建前端后一起更新。
+启动时会自动补建 `task_slot` 和 `pending_cleanup` 两张表。请勿用 `--reset` 升级。原先使用数据目录密钥的部署请继续沿用原密钥。
+
+在已安装后端依赖的环境中运行以下命令。测试使用临时 SQLite 和模拟页面，无需真实 Cookie。
+
+```bash
+cd backend
+python -m unittest discover -s tests -v
+```
+
+浏览器回归可选，使用本地构建的桌面和移动界面。已有 Chromium 时也可以通过 `CHROMIUM_PATH` 指定可执行文件。
+
+```bash
+# 从仓库根目录运行
+(cd frontend && npm ci && npm run typecheck && npm run lint && npm run build)
+cd backend
+python -m pip install playwright
+python -m playwright install chromium
+python -m unittest discover -s tests -p browser.py -v
+```
 
 ## Cookie 设置
 

@@ -9,7 +9,7 @@ interface Props {
 }
 
 /** 已经结束、点了取消也没意义的状态 */
-const FINISHED = ['written', 'indexed', 'cancelled', 'images_done'];
+const CANCELLABLE = ['queued', 'downloading', 'downloaded'];
 /** 这两种状态才有「去阅读」的入口（数据确实已入库） */
 const READABLE = ['written', 'indexed', 'images_done'];
 
@@ -39,7 +39,7 @@ export function MobileTaskList({ tasks, onCancel, onRetry, onOpenThread }: Props
       {tasks.map((task) => {
         const kind = TASK_STATUS_KIND[task.status];
         const isError = kind === 'error';
-        const done = FINISHED.includes(task.status);
+
         const estimate = estimateRemaining(task, nowSeconds);
         const percent = task.totalPages > 0 ? Math.min(100, Math.round((task.page / task.totalPages) * 100)) : 0;
         // 标题常常就是「No.串号」，与上面那行重复时不再显示
@@ -92,7 +92,7 @@ export function MobileTaskList({ tasks, onCancel, onRetry, onOpenThread }: Props
                 <button
                   className="btn btn-sm"
                   // 已经结束或正在取消的任务再点取消没有意义
-                  disabled={done || task.status === 'cancelling'}
+                  disabled={!CANCELLABLE.includes(task.status)}
                   onClick={() => onCancel(task.taskId)}
                 >
                   取消

@@ -80,7 +80,7 @@ export function ThreadRow({
           <button
             className="btn btn-sm"
             disabled={updating}
-            title="后台提交该串的下载任务（只补最后一页及之后）"
+            title="后台提交该串的下载任务（从缺页或末页开始更新）"
             onClick={() => onUpdate(thread.threadId)}
           >
             {updating ? '提交中…' : '更新'}

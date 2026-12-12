@@ -24,6 +24,7 @@ x-app-env: &app-env
   # 首次启动创建的管理员口令（不设则为 admin，并写一条 warn 日志）
   THREAD_READER_ADMIN_PASSWORD: ${THREAD_READER_ADMIN_PASSWORD:-admin}
   # 登录 Cookie：只从环境读，不入库、不进镜像
+  THREAD_READER_SECRET_KEY: ${THREAD_READER_SECRET_KEY:-}
   THREAD_READER_NMB_COOKIE: ${THREAD_READER_NMB_COOKIE:-}
   THREAD_READER_FETCH_PAUSE: ${THREAD_READER_FETCH_PAUSE:-1.2}
   THREAD_READER_FETCH_MAX_PAGES: ${THREAD_READER_FETCH_MAX_PAGES:-2000}
@@ -112,8 +113,11 @@ services:
       <<: *app-env
     volumes:
       - appdata:/app/backend/data
-    depends_on: *app-depends
     # worker 不提供 HTTP，镜像里的 api 健康检查对它没意义
+    # 等 API 初始化完表结构和管理员后再启动，避免首次部署或升级时两个进程同时建表。
+    depends_on:
+      api:
+        condition: service_healthy
     healthcheck:
       disable: true
     restart: unless-stopped

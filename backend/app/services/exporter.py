@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import html
 import io
 import json
 import logging
@@ -162,7 +163,8 @@ def _payload(posts: list[PostOut]) -> list[dict]:
                 'timestamp': fmt_time(post.created_at),
                 'title': post.title or '',
                 'name': post.name or '',
-                'content': post.content or '',
+                # 共享导出器接收 HTML，这里把已解析的纯文本编码一次。
+                'content': html.escape(post.content or '', quote=False),
                 'is_po': post.is_po,
                 'is_admin': post.is_admin,
                 'is_sage': post.is_sage,

@@ -1,10 +1,10 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
 import { mergeTasks, openTaskStream } from '../api/taskStream';
 import { DEFAULT_SETTINGS, type Bookmark, type DownloadTask, type Session, type UserSettings } from '../api/types';
 
-/** 设置本地缓存一份，刷新时先上屏再与后端对齐 */
-const SETTINGS_KEY = 'xdnmb.settings';
+/** 本地缓存仅用于该账号读取设置失败时的回退。 */
+const settingsKey = (user: Session) => `xdnmb.settings.${user.userId}.${user.username}`;
 
 export interface Notice {
   id: number;
@@ -17,7 +17,7 @@ const TASK_STREAM_LIMIT = 200;
 /** 实时推送断了才启用的兜底轮询间隔；正常情况下一次都用不到 */
 const TASK_FALLBACK_POLL_MS = 30000;
 /** 这些状态算「任务已结束」，用来决定什么时候弹 toast */
-const TASK_DONE = ['indexed', 'written', 'images_done', 'failed', 'write_failed', 'index_failed', 'images_failed'];
+const TASK_DONE = ['indexed', 'images_done', 'failed', 'write_failed', 'index_failed', 'images_failed'];
 
 interface AppState {
   session: Session | null;
@@ -64,7 +64,12 @@ function loadJson<T>(key: string, fallback: T): T {
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
-  const [settings, setSettings] = useState<UserSettings>(() => loadJson(SETTINGS_KEY, DEFAULT_SETTINGS));
+  const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
+  const accountVersion = useRef(0);
+  const logoutRequest = useRef<Promise<void>>(Promise.resolve());
+  const settingsTimer = useRef<number | null>(null);
+  const pendingSettings = useRef<Partial<UserSettings>>({});
+  const writes = useRef<Promise<void>>(Promise.resolve());
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [notices, setNotices] = useState<Notice[]>([]);
   const [ready, setReady] = useState(false);
@@ -91,7 +96,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    try {
+      // 旧版本全局缓存没有归属信息，不能用于任何账号。
+      localStorage.removeItem('xdnmb.settings');
+      if (session) localStorage.setItem(settingsKey(session), JSON.stringify(settings));
+    } catch {
+      // 禁用存储时仍然可以读取服务端设置。
+    }
     const root = document.documentElement;
     root.dataset.theme = settings.theme;
     root.dataset.font = settings.fontFamily;
@@ -99,47 +110,50 @@ export function AppProvider({ children }: { children: ReactNode }) {
     root.style.setProperty('--font-size-base', `${settings.fontSize}px`);
     root.style.setProperty('--line-height-base', String(settings.lineHeight));
     root.style.setProperty('--brightness', `${settings.brightness}%`);
-  }, [settings]);
+  }, [settings, session]);
 
-  /** 启动时向后端确认登录态，并拉取服务端设置 */
-  useEffect(() => {
-    let alive = true;
-    (async () => {
-      try {
-        const current = await api.me();
-        if (!alive) return;
-        setSession(current);
-        if (current) {
-          const remote = await api.fetchSettings().catch(() => null);
-          if (alive && remote) setSettings((prev) => ({ ...prev, ...remote }));
-        }
-      } catch {
-        if (alive) setSession(null);
-      } finally {
-        if (alive) setReady(true);
-      }
-    })();
-    return () => {
-      alive = false;
-    };
+  const resetAccount = useCallback(() => {
+    accountVersion.current += 1;
+    if (settingsTimer.current !== null) window.clearTimeout(settingsTimer.current);
+    pendingSettings.current = {};
+    setSession(null);
+    setSettings(DEFAULT_SETTINGS);
+    setBookmarks([]);
+    setNotices([]);
+    return accountVersion.current;
+  }, []);
+
+  // 初次打开与切换账号使用同一条加载路径。所有个人状态就绪后才挂载页面。
+  const loadAccount = useCallback(async (current: Session, version: number) => {
+    const [remote, list] = await Promise.all([
+      api.fetchSettings(current.userId).catch((error: unknown) => {
+        if (error instanceof ApiError && ['ACCOUNT_CHANGED', 'UNAUTHORIZED'].includes(error.code)) throw error;
+        return null;
+      }),
+      api.fetchBookmarks(current.userId).catch(() => []),
+    ]);
+    if (version !== accountVersion.current) return;
+    setSettings(remote ? { ...DEFAULT_SETTINGS, ...remote } : loadJson(settingsKey(current), DEFAULT_SETTINGS));
+    setBookmarks(list);
+    setSession(current);
   }, []);
 
   useEffect(() => {
-    if (!session) {
-      setBookmarks([]);
-      setReady(true);
-      return;
-    }
-    let alive = true;
-    api
-      .fetchBookmarks()
-      .then((list) => alive && setBookmarks(list))
+    const version = ++accountVersion.current;
+    void api
+      .me()
+      .then(async (current) => {
+        if (current && version === accountVersion.current) await loadAccount(current, version);
+      })
       .catch(() => undefined)
-      .finally(() => alive && setReady(true));
+      .finally(() => {
+        if (version === accountVersion.current) setReady(true);
+      });
     return () => {
-      alive = false;
+      accountVersion.current += 1;
+      if (settingsTimer.current !== null) window.clearTimeout(settingsTimer.current);
     };
-  }, [session]);
+  }, [loadAccount]);
 
   // 后台任务：一条 SSE 连接推实时状态（任何页面都能收到「任务结束」的提示）。
   // 以前是每 6 秒 fetch 一次任务列表，现在服务端只在真有变化时推，空闲只发心跳。
@@ -151,8 +165,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const seenDone = useRef<Set<string> | null>(null);
 
   const refreshTasks = useCallback(async () => {
+    const version = accountVersion.current;
     const list = await api.fetchTasks({ limit: TASK_STREAM_LIMIT, withAhead: true }).catch(() => null);
-    if (!list) return;
+    if (!list || version !== accountVersion.current) return;
     setTasks(list);
     setTasksReady(true);
   }, []);
@@ -217,11 +232,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(
     async (username: string, password: string) => {
-      const next = await api.login(username, password);
-      setSession(next);
-      notify(`欢迎回来，${next.username}`, 'ok');
+      const version = resetAccount();
+      setReady(false);
+      try {
+        await logoutRequest.current;
+        const next = await api.login(username, password);
+        if (version !== accountVersion.current) return;
+        await loadAccount(next, version);
+        if (version === accountVersion.current) notify(`欢迎回来，${next.username}`, 'ok');
+      } finally {
+        if (version === accountVersion.current) setReady(true);
+      }
     },
-    [notify],
+    [loadAccount, notify, resetAccount],
   );
 
   const register = useCallback(
@@ -233,52 +256,55 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const logout = useCallback(() => {
-    void api.logout().catch(() => undefined);
-    setSession(null);
-    notify('已注销');
-  }, [notify]);
-
-  const settingsTimer = useRef<number | null>(null);
-  const pushSettings = useCallback(
-    (next: UserSettings) => {
-      if (settingsTimer.current) window.clearTimeout(settingsTimer.current);
-      settingsTimer.current = window.setTimeout(() => {
-        void api.saveSettings(next).catch(() => notify('设置同步失败（已保存在本地）', 'error'));
-      }, 500);
-    },
-    [notify],
-  );
+    resetAccount();
+    logoutRequest.current = api
+      .logout()
+      .then(() => notify('已注销'))
+      .catch(() => notify('注销请求失败，请检查网络后重试', 'error'));
+  }, [notify, resetAccount]);
 
   const saveSettings = useCallback(
     (patch: Partial<UserSettings>) => {
-      setSettings((prev) => {
-        const next = { ...prev, ...patch };
-        if (session) pushSettings(next);
-        return next;
-      });
+      if (!session || !ready) return;
+      setSettings((prev) => ({ ...prev, ...patch }));
+      // 合并连续输入，只提交实际改过的字段。写请求串行执行，避免旧请求后到。
+      const version = accountVersion.current;
+      pendingSettings.current = { ...pendingSettings.current, ...patch };
+      if (settingsTimer.current !== null) window.clearTimeout(settingsTimer.current);
+      settingsTimer.current = window.setTimeout(() => {
+        if (version !== accountVersion.current) return;
+        const changes = pendingSettings.current;
+        pendingSettings.current = {};
+        writes.current = writes.current.then(async () => {
+          if (version !== accountVersion.current) return;
+          try {
+            await api.saveSettings(session.userId, changes);
+          } catch {
+            if (version === accountVersion.current) notify('设置同步失败，请刷新确认当前账号', 'error');
+          }
+        });
+      }, 500);
     },
-    [pushSettings, session],
+    [notify, ready, session],
   );
 
-  const resetSettings = useCallback(
-    () =>
-      setSettings((prev) => ({
-        ...DEFAULT_SETTINGS,
-        blacklistCookies: prev.blacklistCookies,
-        blacklistThreads: prev.blacklistThreads,
-      })),
-    [],
-  );
+  const resetSettings = useCallback(() => {
+    const defaults: Partial<UserSettings> = { ...DEFAULT_SETTINGS };
+    delete defaults.blacklistCookies;
+    delete defaults.blacklistThreads;
+    saveSettings(defaults);
+  }, [saveSettings]);
 
   const toggleBookmark = useCallback(
     async (threadId: number) => {
+      const version = accountVersion.current;
       const added = await run(() => api.toggleBookmark(threadId));
-      if (added === undefined) return;
+      if (added === undefined || version !== accountVersion.current) return;
       notify(added ? '已加入书签' : '已移出书签', 'ok');
-      const list = await api.fetchBookmarks().catch(() => []);
-      setBookmarks(list);
+      const list = await api.fetchBookmarks(session?.userId).catch(() => []);
+      if (version === accountVersion.current) setBookmarks(list);
     },
-    [notify, run],
+    [notify, run, session?.userId],
   );
 
   const blockCookie = useCallback(

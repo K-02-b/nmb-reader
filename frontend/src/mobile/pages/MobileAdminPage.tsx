@@ -849,6 +849,11 @@ export function MobileAdminPage() {
                 key={op}
                 className={`btn ${op === 'restore' ? 'btn-danger' : ''}`}
                 onClick={async () => {
+                  if (
+                    op === 'restore' &&
+                    !window.confirm('恢复最近的备份会覆盖当前数据库。确认已经保存需要保留的数据，并继续恢复？')
+                  )
+                    return;
                   const text = await run(() => api.dbOperation(op));
                   if (text) setDbResult(text);
                 }}
@@ -864,7 +869,7 @@ export function MobileAdminPage() {
               {dbStats.backups.length > 0 ? ` · 最近备份 ${dbStats.backups[0]}` : ' · 暂无备份'}
             </p>
           )}
-          <p className="hint">恢复与清理会写入系统日志；恢复后需要重启服务才能加载新数据。</p>
+          <p className="hint">恢复会覆盖当前数据库。请等下载任务结束后操作，恢复完成后刷新页面。</p>
         </div>
       )}
 

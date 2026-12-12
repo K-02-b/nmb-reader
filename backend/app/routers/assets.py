@@ -22,14 +22,14 @@ router = APIRouter(prefix='/api', tags=['assets'], dependencies=[Depends(require
 # ---- 图片 ----
 @router.get('/images/{thread_id}/{post_id}', summary='图片：本地优先，缺失回源图床')
 def get_image(thread_id: int, post_id: int, db: Session = Depends(get_db)) -> Response:
-    local = images.find_local(thread_id, post_id)
-    if local is not None:
-        return FileResponse(local, media_type=images.content_type(local))
     row = db.get(PostBody, (thread_id, post_id))
     if row is None:
         raise not_found('找不到这一楼', 'POST_NOT_FOUND')
-    if row.img_source:
-        return RedirectResponse(row.img_source, status_code=302)
+    local = images.find_local(thread_id, post_id)
+    if local is not None:
+        return FileResponse(local, media_type=images.content_type(local))
+    if row.img_source or row.img:
+        return RedirectResponse(row.img_source or row.img, status_code=302)
     raise not_found('这一楼没有图片', 'IMAGE_NOT_FOUND')
 
 
@@ -100,10 +100,11 @@ def db_restore(
     db: Session = Depends(get_db),
     user: AppUser = Depends(require_db_manage),
 ) -> DbOperationOut:
+    user_id = user.user_id
     message = maintenance.restore(db, payload.name if payload else None)
     from ..services.auth import log as write_log
 
-    write_log(db, 'warn', 'db', message, user.user_id)
+    write_log(db, 'warn', 'db', message, user_id)
     return DbOperationOut(message=message)
 
 

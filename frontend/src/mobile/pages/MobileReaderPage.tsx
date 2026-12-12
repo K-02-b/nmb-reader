@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { api, ApiError } from '../../api/client';
-import type { Post, PostBookmark, Thread } from '../../api/types';
+import { api } from '../../api/client';
+import type { Post, PostBookmark } from '../../api/types';
 import { useApp } from '../../state/AppContext';
 import { useTagVocab } from '../../state/TagVocabContext';
 import { PostCard } from '../../components/PostCard';
@@ -20,7 +20,7 @@ import {
   type BookmarkFilter,
 } from '../../components/bookmarkFilter';
 import { loadRecentKeywords, rememberKeyword } from '../../components/recentKeywords';
-import { loadReadPosition, saveReadPosition, scrollToPost, topPostId } from '../../components/readPosition';
+import { useThreadReader } from '../../components/useThreadReader';
 import { fmtRelative } from '../../components/format';
 import {
   IconArrowLeft,
@@ -57,34 +57,32 @@ export function MobileReaderPage() {
     blockCookie,
     blockThread,
     isCookieBlocked,
-    isThreadBlocked,
     notify,
     mergeTaskList,
-    ready,
     run,
   } = useApp();
   const { vocab } = useTagVocab();
   const canManage = Boolean(session?.permissions.includes('thread.edit'));
   const canDownload = Boolean(session?.permissions.includes('thread.download'));
 
-  const [thread, setThread] = useState<Thread | null>(null);
-  const [posts, setPosts] = useState<Post[]>([]);
-  const [total, setTotal] = useState(0);
-  /** 带引用参数进来时不去翻旧位置，否则会跟引用跳转打架 */
-  const [opened] = useState(() => {
-    const explicit = Number(searchParams.get('page') ?? 0);
-    const quoted = Boolean(searchParams.get('quote'));
-    return { explicit, saved: quoted ? null : loadReadPosition(session?.username, threadId) };
-  });
-  const [page, setPage] = useState(opened.explicit || opened.saved?.page || 1);
-  const [poOnly, setPoOnly] = useState(searchParams.get('po') === '1');
-  const [pagingMode, setPagingMode] = useState(settings.pagingMode);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  /** 要跳过去的那一楼 */
-  const [jumpTarget, setJumpTarget] = useState<number | null>(
-    searchParams.get('post') ? Number(searchParams.get('post')) : null,
-  );
+  const {
+    page,
+    setPage,
+    poOnly,
+    setPoOnly,
+    pagingMode,
+    setPagingMode,
+    setJumpTarget,
+    thread,
+    posts,
+    total,
+    loading,
+    error,
+    returnTo,
+    restorePosition,
+    rememberPosition,
+  } = useThreadReader(threadId);
+  const [keyword, setKeyword] = useState('');
   /** 引用弹框：只记根楼层，链路在弹框内部维护 */
   const [quoteRoot, setQuoteRoot] = useState<number | null>(
     searchParams.get('quote') ? Number(searchParams.get('quote')) : null,
@@ -96,7 +94,6 @@ export function MobileReaderPage() {
   const [suggestDetail, setSuggestDetail] = useState('');
 
   // ---- 串内检索（抽屉）与书签抽屉 ----
-  const [keyword, setKeyword] = useState('');
   const [peekKeyword, setPeekKeyword] = useState('');
   const [peekHits, setPeekHits] = useState<Post[]>([]);
   const [peekTotal, setPeekTotal] = useState(0);
@@ -108,63 +105,17 @@ export function MobileReaderPage() {
   const [bookmarkFilter, setBookmarkFilter] = useState<BookmarkFilter>(
     () => loadBookmarkFilter('thread', session?.username) ?? defaultBookmarkFilter('thread', threadId),
   );
-  /** 跳到别处前记下的阅读位置，用来「返回原处」 */
-  const [returnTo, setReturnTo] = useState<{ page: number; postId: number } | null>(null);
-  const pendingScroll = useRef<{ page: number; postId: number } | null>(null);
-
   const openQuote = useCallback((postId: number) => setQuoteRoot(postId), []);
 
-  /** 记住当前阅读位置，之后可以一键回去 */
-  const rememberPosition = useCallback(() => {
-    setReturnTo((prev) => prev ?? { page, postId: topPostId() ?? 0 });
-  }, [page]);
-
-  /** 「跳到该楼」：先清掉检索条件，否则目标页会被过滤成空白 */
-  const goToPost = useCallback(
-    async (postId: number) => {
-      const target = await api.quotePost(postId).catch(() => null);
-      if (!target) {
-        notify(`找不到 No.${postId}（可能未被下载）`, 'error');
-        return;
-      }
-      if (target.threadId !== threadId) {
-        notify(`该引用属于 No.${target.threadId}，正在跳转`, 'info');
-        navigate(`/m/t/${target.threadId}?post=${postId}`);
-        return;
-      }
-      setKeyword('');
-      setPagingMode('island');
-      setPoOnly(false);
-      // 串首的 pageNum 是 0，但接口的 page 从 1 起，得夹一下
-      setPage(Math.max(1, target.pageNum));
-      setJumpTarget(postId);
-      setQuoteRoot(null);
-    },
-    [navigate, notify, threadId],
-  );
-
-  /** 跳过去之后把那一条闪一下 */
-  const highlightPost = (postId: number) => {
-    const el = document.getElementById(`p${postId}`);
-    if (!el) return;
-    el.style.transition = 'background 0.4s';
-    el.style.background = 'color-mix(in srgb, var(--accent) 12%, transparent)';
-    window.setTimeout(() => {
-      el.style.background = '';
-    }, 1400);
+  const goToPost = (postId: number) => {
+    setKeyword('');
+    setJumpTarget(postId);
+    setQuoteRoot(null);
   };
 
   const backToPosition = () => {
-    if (!returnTo) return;
-    setReturnTo(null);
     setKeyword('');
-    setPoOnly(false);
-    if (returnTo.page === page) {
-      void scrollToPost(returnTo.postId, true);
-      return;
-    }
-    pendingScroll.current = returnTo;
-    setPage(returnTo.page);
+    restorePosition();
   };
 
   /** 串内检索：命中只在抽屉里看，正文不动 */
@@ -196,7 +147,7 @@ export function MobileReaderPage() {
   const jumpFromPeek = async (postId: number) => {
     rememberPosition();
     setSheet(null);
-    await goToPost(postId);
+    goToPost(postId);
   };
 
   // 楼层书签：切串时重新拉；只有自己能看见
@@ -298,7 +249,7 @@ export function MobileReaderPage() {
     rememberPosition();
     setSheet(null);
     if (bookmark.threadId === threadId) {
-      await goToPost(bookmark.postId);
+      goToPost(bookmark.postId);
       return;
     }
     navigate(`/m/t/${bookmark.threadId}?post=${bookmark.postId}`);
@@ -314,146 +265,6 @@ export function MobileReaderPage() {
     mergeTaskList([task]);
     notify(`已提交更新 No.${threadId}（任务 ${task.taskId}）`, 'ok');
   };
-
-  // 返回原处时等新内容渲染完再滚回去
-  useEffect(() => {
-    if (loading || pendingScroll.current === null) return;
-    const target = pendingScroll.current;
-    pendingScroll.current = null;
-    void scrollToPost(target.postId, true);
-  }, [loading, posts]);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError('');
-    try {
-      const [detail, paged] = await Promise.all([
-        api.fetchThread(threadId),
-        api.fetchPosts(threadId, page, settings.pageSize, pagingMode, '', poOnly),
-      ]);
-      setThread(detail);
-      setPosts(paged.items);
-      setTotal(paged.total);
-    } catch (e) {
-      setError(e instanceof ApiError ? e.message : e instanceof Error ? e.message : '加载失败，请稍后重试');
-    } finally {
-      setLoading(false);
-    }
-  }, [page, pagingMode, poOnly, settings.pageSize, threadId]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  // 打开串时滚回上次读到的那一楼（等这一页渲染完再滚，楼层才在 DOM 里）
-  const restoring = useRef(opened.saved?.postId ?? null);
-  useEffect(() => {
-    if (loading || restoring.current === null) return;
-    const postId = restoring.current;
-    void scrollToPost(postId).then(() => {
-      restoring.current = null;
-    });
-  }, [loading, posts]);
-
-  // 本地没有记录时，用服务端记住的页码兜底（换设备也能接着看）
-  const askServer = useRef(!opened.explicit && !opened.saved);
-  useEffect(() => {
-    if (!askServer.current) return;
-    askServer.current = false;
-    void api
-      .fetchProgress()
-      .then((items) => {
-        const found = items.find((item) => item.threadId === threadId);
-        if (found && found.page > 1) setPage(found.page);
-      })
-      .catch(() => undefined);
-  }, [threadId]);
-
-  // 记录阅读进度：页码进服务端（多端可续读），楼号进本地（回到精确的那一楼）
-  useEffect(() => {
-    if (!loading && thread) void api.saveProgress(threadId, page).catch(() => undefined);
-  }, [loading, page, thread, threadId]);
-
-  useEffect(() => {
-    let raf = 0;
-    const remember = () => {
-      // 位置还在恢复中就别记，否则会把要回去的那一楼覆盖掉
-      if (raf || restoring.current !== null) return;
-      raf = window.requestAnimationFrame(() => {
-        raf = 0;
-        const postId = topPostId();
-        if (postId) saveReadPosition(session?.username, threadId, { page, postId });
-      });
-    };
-    window.addEventListener('scroll', remember, { passive: true });
-    remember();
-    return () => {
-      window.removeEventListener('scroll', remember);
-      if (raf) window.cancelAnimationFrame(raf);
-    };
-  }, [page, posts, session?.username, threadId]);
-
-  // URL 里始终带着页码与跳转目标：刷新/分享都能回到同一处
-  useEffect(() => {
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        next.set('page', String(page));
-        if (poOnly) next.set('po', '1');
-        else next.delete('po');
-        if (jumpTarget) next.set('post', String(jumpTarget));
-        else next.delete('post');
-        return next;
-      },
-      { replace: true },
-    );
-  }, [jumpTarget, page, poOnly, setSearchParams]);
-
-  // 跳到某一楼：不在本页就先查出它在第几页，翻过去再滚
-  const resolving = useRef<number | null>(null);
-  useEffect(() => {
-    // ready 之后黑名单才是同步过的，否则会拿旧设置判断「有没有被屏蔽」
-    if (!ready || !jumpTarget || loading) return;
-    const target = jumpTarget;
-    const post = posts.find((item) => item.id === target);
-
-    if (!post) {
-      if (resolving.current === target) {
-        resolving.current = null;
-        setJumpTarget(null);
-        notify(`找不到 No.${target} 的正文，可能还没下载到`, 'warn');
-        return;
-      }
-      resolving.current = target;
-      void api
-        .quotePost(target)
-        .then((found) => {
-          if (found.threadId !== threadId) {
-            setJumpTarget(null);
-            navigate(`/m/t/${found.threadId}?post=${target}`);
-            return;
-          }
-          setPage(Math.max(1, found.pageNum));
-        })
-        .catch(() => {
-          resolving.current = null;
-          setJumpTarget(null);
-          notify(`找不到 No.${target}（可能未被下载）`, 'warn');
-        });
-      return;
-    }
-
-    resolving.current = null;
-    setJumpTarget(null);
-    if (isThreadBlocked(threadId)) {
-      notify(`No.${threadId} 已被你屏蔽，这次是临时打开的`, 'warn');
-    }
-    if (isCookieBlocked(post.cookie)) {
-      notify(`No.${target} 的饼干 ${post.cookie} 在你的黑名单里，这一楼已被隐藏`, 'warn');
-      return;
-    }
-    void scrollToPost(target, true).then(() => highlightPost(target));
-  }, [isCookieBlocked, isThreadBlocked, jumpTarget, loading, navigate, notify, posts, ready, threadId]);
 
   // 只看 Po 时按过滤结果分页，与后端一致
   const totalPages = poOnly

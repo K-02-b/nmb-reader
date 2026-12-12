@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
+import sqlite3
+import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session
 
-from ..db import engine
+from ..db import engine, init_db, sqlite_access
 from ..errors import ApiError, not_found
-from ..models import Post, PostBody, Thread, ThreadTag
+from ..models import PendingCleanup, Post, PostBody, Thread, ThreadTag
 from ..settings import settings
+from . import search
+from .auth import now_ts
 
 CST = timezone(timedelta(hours=8))
 
@@ -22,32 +28,28 @@ def _is_sqlite() -> bool:
 
 
 def _db_path() -> Path:
-    return Path(settings.db_url.replace('sqlite:///', '', 1))
+    return Path(engine.url.database or '')
 
 
 def backup(db: Session) -> str:
     """SQLite 用官方 backup API 做一致性快照（直接拷文件会漏掉 WAL 数据）。"""
-    stamp = datetime.now(tz=CST).strftime('%Y%m%d-%H%M%S')
+    stamp = datetime.now(tz=CST).strftime('%Y%m%d-%H%M%S-%f')
     if _is_sqlite():
-        import sqlite3
-
         source_path = _db_path()
         if not source_path.is_file():
             raise ApiError('数据库文件不存在', 'DB_NOT_FOUND', 500)
         target = settings.backup_dir / f'app-{stamp}.db'
-        source = sqlite3.connect(str(source_path))
+        tmp = target.with_suffix('.tmp')
         try:
-            destination = sqlite3.connect(str(target))
-            try:
+            with closing(sqlite3.connect(source_path)) as source, closing(sqlite3.connect(tmp)) as destination:
                 source.backup(destination)
-            finally:
-                destination.close()
+            tmp.replace(target)
         finally:
-            source.close()
+            tmp.unlink(missing_ok=True)
         size = target.stat().st_size / 1024 / 1024
         return f'备份完成：{target}（{size:.1f} MB）'
 
-    raise ApiError('MySQL 备份请直接用 mysqldump 导出（本接口只覆盖 SQLite）', 'BACKUP_UNSUPPORTED', 501)
+    raise ApiError('在线备份只支持 SQLite，PostgreSQL / MySQL 请使用 pg_dump / mysqldump', 'BACKUP_UNSUPPORTED', 501)
 
 
 def list_backups() -> list[Path]:
@@ -56,22 +58,72 @@ def list_backups() -> list[Path]:
 
 def restore(db: Session, name: str | None = None) -> str:
     if not _is_sqlite():
-        raise ApiError('只有 SQLite 部署支持在线恢复，MySQL 请用导入', 'RESTORE_UNSUPPORTED', 501)
+        raise ApiError('在线恢复只支持 SQLite，PostgreSQL / MySQL 请使用对应的导入工具', 'RESTORE_UNSUPPORTED', 501)
     backups = list_backups()
     if not backups:
         raise not_found('没有可用的备份', 'BACKUP_NOT_FOUND')
-    source = settings.backup_dir / name if name else backups[0]
-    if name and not source.is_file():
+    source = next((path for path in backups if path.name == name), None) if name else backups[0]
+    if source is None or source.is_symlink() or not source.is_file():
         raise not_found('找不到指定的备份', 'BACKUP_NOT_FOUND')
-    target = _db_path()
-    engine.dispose()
-    shutil.copy2(source, target)
-    # WAL/SHM 是旧数据，必须一起清掉
-    for suffix in ('-wal', '-shm'):
-        leftover = Path(f'{target}{suffix}')
-        if leftover.exists():
-            leftover.unlink()
-    return f'已从 {source.name} 恢复，请重启服务以加载新数据'
+
+    # 先释放当前请求的鉴权事务和共享锁。其余请求和正在抓取的 worker
+    # 仍持有共享锁，未排空前不会覆盖任何数据。
+    db.close()
+    gate = db.info.get('maintenance_gate')
+    if gate is not None:
+        gate.rollback()
+    with sqlite_access(exclusive=True):
+        try:
+            with closing(sqlite3.connect(f'{source.resolve().as_uri()}?mode=ro', uri=True)) as snapshot:
+                tables = {r[0] for r in snapshot.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                required = {'thread', 'post', 'post_body', 'app_user', 'download_task'}
+                if not required.issubset(tables) or snapshot.execute('PRAGMA integrity_check').fetchone() != ('ok',):
+                    raise ApiError('备份校验失败，未执行恢复', 'INVALID_BACKUP')
+                deadline = time.monotonic() + 10
+
+                def check_busy(status: int, _remaining: int, _total: int) -> None:
+                    if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and time.monotonic() > deadline:
+                        raise ApiError('数据库仍被占用，请稍后重试', 'DB_BUSY', 409)
+
+                # 由 SQLite 事务写回目标库，不替换打开中的文件或删除 WAL/SHM。
+                engine.dispose()
+                with closing(sqlite3.connect(_db_path())) as target:
+                    snapshot.backup(target, progress=check_busy)
+        except sqlite3.DatabaseError as exc:
+            raise ApiError('无法读取或恢复 SQLite 备份', 'RESTORE_FAILED', 400) from exc
+
+        from . import queue
+
+        init_db()
+        queue.finalize_cancelling(db)
+        queue.requeue_orphans(db)
+    return f'已从 {source.name} 恢复，请刷新页面'
+
+
+def finish_cleanup(db: Session, thread_id: int) -> None:
+    """删除已提交后运行。任一步失败都保留清理记录，图片接口会同步检查楼层是否存在。"""
+    if db.get(Thread, thread_id) is None:
+        try:
+            directory = settings.images_dir / str(thread_id)
+            if directory.is_dir():
+                shutil.rmtree(directory)
+            search.drop_thread(db, thread_id)
+        except Exception:
+            db.rollback()
+            logging.getLogger(__name__).exception('No.%s 的图片或索引清理失败，将重试', thread_id)
+            entry = db.get(PendingCleanup, thread_id)
+            if entry:
+                entry.retry_at = now_ts() + 60
+                db.commit()
+            return
+    db.execute(delete(PendingCleanup).where(PendingCleanup.thread_id == thread_id))
+    db.commit()
+
+
+def retry_cleanup(db: Session) -> None:
+    entry = db.scalar(select(PendingCleanup).where(PendingCleanup.retry_at <= now_ts()).limit(1))
+    if entry:
+        finish_cleanup(db, entry.thread_id)
 
 
 def clean(db: Session) -> str:

@@ -81,6 +81,8 @@ function queryString(query: ThreadQuery): string {
   return params.toString();
 }
 
+export const postImageUrl = (post: Post) => `${API_BASE}/api/images/${post.threadId}/${post.id}`;
+
 export const api = {
   // 认证
   login: (username: string, password: string) =>
@@ -101,13 +103,26 @@ export const api = {
   /** 这个串在当前筛选与排序下排第几条（「在目录显示」用） */
   threadPosition: (threadId: number, query: ThreadQuery) =>
     request<{ index: number; page: number }>(`/api/threads/${threadId}/position?${queryString(query)}`),
-  fetchThread: (threadId: number) => request<Thread>(`/api/threads/${threadId}`),
+  fetchThread: (threadId: number, signal?: AbortSignal) => request<Thread>(`/api/threads/${threadId}`, { signal }),
   fetchTagVocabulary: () => request<TagVocabulary>('/api/tags'),
-  fetchPosts: (threadId: number, page: number, pageSize: number, pagingMode: string, keyword: string, poOnly = false) =>
+  fetchPosts: (
+    threadId: number,
+    page: number,
+    pageSize: number,
+    pagingMode: string,
+    keyword: string,
+    poOnly = false,
+    signal?: AbortSignal,
+  ) =>
     request<Paged<Post>>(
       `/api/threads/${threadId}/posts?page=${page}&pageSize=${pageSize}&pagingMode=${pagingMode}` +
         (keyword ? `&keyword=${encodeURIComponent(keyword)}` : '') +
         (poOnly ? '&poOnly=true' : ''),
+      { signal },
+    ),
+  postPosition: (postId: number, pageSize: number, pagingMode: string, poOnly: boolean) =>
+    request<{ threadId: number; page: number; poOnly: boolean }>(
+      `/api/posts/${postId}/position?pageSize=${pageSize}&pagingMode=${pagingMode}&poOnly=${poOnly}`,
     ),
   quotePost: (postId: number) => request<Post>(`/api/posts/${postId}`),
   fullText: (keyword: string, limit = 200) =>
@@ -165,14 +180,15 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ title }),
     }),
-  fetchBookmarks: () => request<Bookmark[]>('/api/bookmarks'),
+  fetchBookmarks: (userId?: number) =>
+    request<Bookmark[]>(`/api/bookmarks${userId ? `?expectedUserId=${userId}` : ''}`),
   saveProgress: (threadId: number, page: number) =>
     request<void>(`/api/progress/${threadId}`, { method: 'PUT', body: JSON.stringify({ page }) }),
   fetchProgress: () =>
     request<{ items: Array<{ threadId: number; page: number }> }>('/api/progress').then((r) => r.items),
-  fetchSettings: () => request<UserSettings>('/api/settings'),
-  saveSettings: (settings: UserSettings) =>
-    request<UserSettings>('/api/settings', { method: 'PUT', body: JSON.stringify(settings) }),
+  fetchSettings: (userId: number) => request<UserSettings>(`/api/settings?expectedUserId=${userId}`),
+  saveSettings: (expectedUserId: number, patch: Partial<UserSettings>) =>
+    request<UserSettings>('/api/settings', { method: 'PUT', body: JSON.stringify({ ...patch, expectedUserId }) }),
   fetchMeta: () => request<ServerMeta>('/api/meta'),
 
   // Cookie

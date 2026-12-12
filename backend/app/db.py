@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
+from contextlib import contextmanager
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
+from .errors import conflict
 from .settings import settings
 
 connect_args = {'check_same_thread': False} if settings.db_url.startswith('sqlite') else {}
@@ -30,12 +33,37 @@ class Base(DeclarativeBase):
     pass
 
 
-def get_db() -> Iterator[Session]:
-    db = SessionLocal()
+@contextmanager
+def sqlite_access(*, exclusive: bool = False) -> Iterator[sqlite3.Connection | None]:
+    """跨进程的维护锁。读事务允许 API、worker 并行工作，恢复需要独占。
+
+    用独立的小文件，避免业务库 WAL 读写和网络抓取期间的多次 commit 释放锁。
+    """
+    if engine.dialect.name != 'sqlite' or engine.url.database in (None, ':memory:'):
+        yield None
+        return
+    gate = sqlite3.connect(f'{engine.url.database}.maintenance', timeout=0.5, check_same_thread=False)
     try:
-        yield db
+        try:
+            gate.execute('BEGIN EXCLUSIVE' if exclusive else 'BEGIN')
+            gate.execute('SELECT count(*) FROM sqlite_master').fetchone()
+        except sqlite3.OperationalError as exc:
+            raise conflict('数据库正在使用或维护，请稍后重试', 'DB_BUSY') from exc
+        yield gate
     finally:
-        db.close()
+        gate.close()
+
+
+@contextmanager
+def managed_session() -> Iterator[Session]:
+    with sqlite_access() as gate, SessionLocal() as db:
+        db.info['maintenance_gate'] = gate
+        yield db
+
+
+def get_db() -> Iterator[Session]:
+    with managed_session() as db:
+        yield db
 
 
 def _literal(value: object) -> str:
@@ -78,7 +106,7 @@ def add_missing_columns() -> list[str]:
 
 
 def repair_post_flags() -> int:
-    """按 ID 重算派生字段 `is_po`，返回补回来的楼层数（幂等）。
+    """按 ID 重算派生字段 `is_po`，返回修正的楼层数（幂等）。
 
     同一串里显示 ID 与串首相同就是楼主。老库（早期版本或归档器写入的库）里 `is_po`
     可能整片为 false，用这条规则纯 SQL 补回，不必重新抓串。
@@ -86,15 +114,25 @@ def repair_post_flags() -> int:
     """
     from sqlalchemy import text
 
-    where = (
-        "is_po = :no AND cookie <> '' "
-        'AND EXISTS (SELECT 1 FROM thread WHERE thread.thread_id = post.thread_id AND thread.cookie = post.cookie)'
-    )
-    params = {'yes': True, 'no': False}
+    match = 'thread.cookie = post.cookie'
+    conditions = []
+    if engine.dialect.name == 'mysql':
+        # MySQL 常用的排序规则忽略大小写。修正旧版曾误补的标记，再按字节精确匹配。
+        binary = 'CAST(thread.cookie AS BINARY) = CAST(post.cookie AS BINARY)'
+        conditions.append((f'{match} AND NOT ({binary})', False))
+        match = binary
+    conditions.append((match, True))
+    fixed = 0
     with engine.begin() as connection:
-        if connection.execute(text(f'SELECT 1 FROM post WHERE {where} LIMIT 1'), params).first() is None:
-            return 0
-        return connection.execute(text(f'UPDATE post SET is_po = :yes WHERE {where}'), params).rowcount or 0
+        for predicate, target in conditions:
+            where = (
+                "is_po <> :target AND cookie <> '' "
+                f'AND EXISTS (SELECT 1 FROM thread WHERE thread.thread_id = post.thread_id AND {predicate})'
+            )
+            params = {'target': target}
+            if connection.execute(text(f'SELECT 1 FROM post WHERE {where} LIMIT 1'), params).first() is not None:
+                fixed += connection.execute(text(f'UPDATE post SET is_po = :target WHERE {where}'), params).rowcount
+    return fixed
 
 
 def init_db() -> list[str]:
@@ -106,7 +144,7 @@ def init_db() -> list[str]:
     notes = [f'新增列 {name}' for name in add_missing_columns()]
     fixed = repair_post_flags()
     if fixed:
-        notes.append(f'补回 {fixed} 个楼层的 PO 标记')
+        notes.append(f'修正 {fixed} 个楼层的 PO 标记')
     with SessionLocal() as db:
         create_fts_table(db)
     return notes

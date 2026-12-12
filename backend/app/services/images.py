@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import mimetypes
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -41,31 +42,38 @@ def find_local(thread_id: int, post_id: int) -> Path | None:
     return None
 
 
-def count_pending_images(db: Session, thread_id: int, limit: int = 5000) -> int:
-    """还没本地化的图片张数（只查库和文件，不发请求）。"""
-    if not settings.images_enabled:
-        return 0
+def _pending_images(db: Session, thread_id: int, limit: int | None) -> list[tuple[int, str, Path]]:
+    """先剔除已缓存的图片，再按待办数量截断，保证后面的图片也能补齐。"""
+    if not settings.images_enabled or (limit is not None and limit <= 0):
+        return []
     rows = db.execute(
-        select(PostBody.id, PostBody.img_source).where(
-            PostBody.thread_id == thread_id, PostBody.img_source.is_not(None)
-        )
-    ).all()
-    pending = 0
-    for post_id, source in rows[:limit]:
+        select(PostBody.id, PostBody.img_source, PostBody.img)
+        .where(PostBody.thread_id == thread_id, PostBody.img_source.is_not(None) | PostBody.img.is_not(None))
+        .order_by(PostBody.id)
+    )
+    pending: list[tuple[int, str, Path]] = []
+    for post_id, original, thumbnail in rows:
+        source = original or thumbnail
         if not source:
             continue
         target = local_path(thread_id, post_id, source)
         if target.is_file() and target.stat().st_size > 0:
             continue
-        pending += 1
+        pending.append((post_id, source, target))
+        if limit is not None and len(pending) >= limit:
+            break
     return pending
+
+
+def count_pending_images(db: Session, thread_id: int, limit: int | None = None) -> int:
+    return len(_pending_images(db, thread_id, limit))
 
 
 def fetch_thread_images_progress(
     db: Session,
     thread_id: int,
     cookie: str = '',
-    limit: int = 5000,
+    limit: int | None = None,
     concurrency: int | None = None,
     on_progress=None,
 ) -> tuple[int, int]:
@@ -73,20 +81,7 @@ def fetch_thread_images_progress(
     if not settings.images_enabled:
         return 0, 0
     workers = max(1, int(concurrency if concurrency is not None else settings.image_concurrency))
-    rows = db.execute(
-        select(PostBody.id, PostBody.img_source).where(
-            PostBody.thread_id == thread_id, PostBody.img_source.is_not(None)
-        )
-    ).all()
-
-    pending: list[tuple[int, str, Path]] = []
-    for post_id, source in rows[:limit]:
-        if not source:
-            continue
-        target = local_path(thread_id, post_id, source)
-        if target.is_file() and target.stat().st_size > 0:
-            continue
-        pending.append((post_id, source, target))
+    pending = _pending_images(db, thread_id, limit)
     total = len(pending)
     if not pending:
         return 0, 0
@@ -104,7 +99,15 @@ def fetch_thread_images_progress(
         if not data:
             return False
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        # 图片接口可能同时在读。仅在完整写入后发布，以免半张图片成为永久缓存。
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
+            temp_path = Path(tmp.name)
+            try:
+                tmp.write(data)
+                tmp.close()
+                temp_path.replace(target)
+            finally:
+                temp_path.unlink(missing_ok=True)
         return True
 
     saved = 0

@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { TagVocabulary, ThreadQuery } from '../api/types';
 
 /**
@@ -16,6 +17,7 @@ export function FilterPanel({
   onChange: (patch: Partial<ThreadQuery>) => void;
   onReset: () => void;
 }) {
+  const [tagDraft, setTagDraft] = useState<string | null>(null);
   return (
     <div className="tools-body tools-form-body">
       <div className="field">
@@ -137,15 +139,18 @@ export function FilterPanel({
         <input
           id="filter-tags"
           className="input"
-          value={(query.tags ?? []).join(',')}
-          onChange={(e) =>
+          value={tagDraft ?? (query.tags ?? []).join(',')}
+          onChange={(e) => {
+            const raw = e.target.value;
+            setTagDraft(raw);
             onChange({
-              tags: e.target.value
-                .split(',')
+              tags: raw
+                .split(/[,，]/)
                 .map((tag) => tag.trim())
                 .filter(Boolean),
-            })
-          }
+            });
+          }}
+          onBlur={() => setTagDraft(null)}
           placeholder="例如 精华,长团"
         />
       </div>
@@ -160,7 +165,13 @@ export function FilterPanel({
       </label>
 
       <div className="row mt-12">
-        <button className="btn btn-sm" onClick={onReset}>
+        <button
+          className="btn btn-sm"
+          onClick={() => {
+            setTagDraft(null);
+            onReset();
+          }}
+        >
           重置条件
         </button>
       </div>

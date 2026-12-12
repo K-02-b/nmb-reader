@@ -38,8 +38,9 @@
 
 - `app/services/search.py` 的 `SearchBackend` 协议只有三个方法：
   `search()`（回 id 对）、`index_thread()`、`drop_thread()`——全部只碰索引，不碰业务数据
-- `app/services/importer.py` 先写关系库，提交成功后再调 `search.index_thread()`；
-  索引失败只记 warn，**不回滚入库**（因为索引可重建）
+- 下载任务先通过 `import_thread_payload(index=False)` 提交数据，再由 worker 调用一次 `search.index_thread()`。
+  索引失败时任务进入 `index_failed`，已入库的楼层仍然可读。独立调用导入服务默认同步索引。
+- 删除串时在同一事务登记 `pending_cleanup`。提交后清理图片与检索索引，清理失败由 worker 重试。
 - `search.ManticoreBackend.search()` 捕获异常后自动用 `LikeBackend()` 兜底
 
 ## 2. 选型其实是「每层各选一个」
@@ -58,10 +59,10 @@
 ```text
 用户提交申请（记录 submitted_by）→ download_task(queued)
   worker claim → downloading → nmb_parse.download_thread() 抓岛上各页
-  → downloaded → importer 写入关系库（post / post_body / thread / thread_tag）
-  → writing → written → search.index_thread() 推倒排索引
-  → indexing → images.fetch_thread_images_progress() 图片本地化
-  → indexed（前端可读、可搜、可导出）
+  → downloaded → writing → importer 写入关系库 → written
+  → indexing → search.index_thread() 推倒排索引
+  → 如有缺图则另排 images 任务 → indexed（可读、可搜、可导出）
+  图片消费者独立执行 images_running → images_done / images_failed
 ```
 
 失败态见 [`state-machine.md`](state-machine.md)。索引失败不影响已入库的数据——
@@ -75,9 +76,9 @@ false，`init_db()` 会用同一条规则补一遍（`repair_post_flags()`），
 ## 4. 任务队列与状态
 
 下载任务（`download_task`）存在关系库里：重启不丢任务，管理页与所有用户看到的状态
-就是表里的状态，不存在两处状态不一致。单 worker 串行消费，领取语义是一条
-`WHERE status='queued' ORDER BY submitted_at LIMIT 1`；将来要多 worker 并行，
-再上 PostgreSQL 的 `FOR UPDATE SKIP LOCKED`。
+就是表里的状态。一个 worker 进程分别消费正文和图片，两类各自按提交时间和任务号排序。
+新建或重试在同一事务占用 `task_slot` 的 `(thread_id, kind)` 唯一位置，任务到达终态时释放。
+领取时条件更新 `status='queued'` 的任务，只有更新成功者会继续处理。部署时仍仅运行一个 worker 进程，启动时会重新排队被中断的任务。
 
 ## 5. Cookie 归属
 

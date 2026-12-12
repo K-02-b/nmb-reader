@@ -8,7 +8,7 @@ interface Props {
   onOpenThread: (threadId: number) => void;
 }
 
-const FINISHED = ['written', 'indexed', 'cancelled', 'images_done'];
+const CANCELLABLE = ['queued', 'downloading', 'downloaded'];
 
 /** 按「已用时间 / 已完成页数」粗估剩余时间，只算下载阶段。 */
 function estimateRemaining(task: DownloadTask, nowSeconds: number): string | null {
@@ -115,7 +115,7 @@ export function TaskTable({ tasks, onCancel, onRetry, onOpenThread }: Props) {
                     ) : (
                       <button
                         className="btn btn-sm"
-                        disabled={FINISHED.includes(task.status) || task.status === 'cancelling'}
+                        disabled={!CANCELLABLE.includes(task.status)}
                         onClick={() => onCancel(task.taskId)}
                       >
                         取消

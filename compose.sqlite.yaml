@@ -67,6 +67,10 @@ services:
       <<: *local-env
     volumes:
       - appdata:/app/backend/data
+    # 等 API 初始化完表结构和管理员后再启动，避免首次部署或升级时两个进程同时建表。
+    depends_on:
+      api:
+        condition: service_healthy
     healthcheck:
       disable: true
     restart: unless-stopped

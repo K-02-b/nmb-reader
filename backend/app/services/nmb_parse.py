@@ -11,7 +11,6 @@ from __future__ import annotations
 import html
 import logging
 import re
-import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -303,8 +302,12 @@ def parse_post_block(block: str, thread_id: int, page_num: int, is_op: bool) -> 
     }
 
 
-def last_page_of(page: str) -> int:
-    pages = [int(p) for p in re.findall(r'/t/\d+\?page=(\d+)', page)]
+def last_page_of(page: str, thread_id: int | None = None) -> int:
+    pages = [
+        int(number)
+        for tid, number in re.findall(r'/t/(\d+)\?page=(\d+)', page)
+        if thread_id is None or int(tid) == thread_id
+    ]
     return max(pages) if pages else 1
 
 
@@ -384,8 +387,7 @@ def build_thread(thread_id: int, pages: list[tuple[int, str]], tags: list[dict] 
     op_cookie = op['cookie']
     if op_cookie:
         for post in unique:
-            if post['cookie'] == op_cookie:
-                post['isPo'] = True
+            post['isPo'] = post['cookie'] == op_cookie
 
     return {
         'thread': {
@@ -432,7 +434,16 @@ def download_thread(
         if 'h-threads-content' not in first_html and 'h-threads-item-reply' not in first_html:
             raise FetchError(f'No.{thread_id} 打不开，串号不存在或 Cookie 失效', code='THREAD_NOT_FOUND')
 
-        total_pages = last_page_of(first_html)
+        total_pages = last_page_of(first_html, thread_id)
+        home_html = None
+        if first_page_num > 1:
+            # 末页的「当前页」可能没有链接，结合增量更新本就需要的首页判断总页数。
+            if should_stop and should_stop():
+                raise FetchError('任务已取消', code='CANCELLED')
+            home_html = session.get(f'{BASE}/t/{thread_id}?page=1')
+            total_pages = max(total_pages, last_page_of(home_html, thread_id))
+        if total_pages < first_page_num:
+            raise FetchError('页码与串的总页数不符，请稍后重试', code='PARSE_FAILED')
         # 安全阀：防止误输入串号抓一个超大串（页数多不等于 Cookie 失效）
         if total_pages > max_pages:
             raise FetchError(
@@ -441,16 +452,20 @@ def download_thread(
                 code='PAGE_LIMIT_EXCEEDED',
             )
 
-        plan = [page for page in range(first_page_num, total_pages + 1) if page != first_page_num]
+        plan = range(first_page_num + 1, total_pages + 1)
         need = total_pages - first_page_num + 1
         pages: dict[int, str] = {}
         seen_signatures: set[tuple] = set()
-        state = {'done': 0}
-        lock = threading.Lock()
 
         def absorb(page_num: int, page_html: str) -> None:
             """解析一页、检测重复、记进度。"""
-            _op, replies = parse_page(page_html, thread_id, page_num)
+            op, replies = parse_page(page_html, thread_id, page_num)
+            if (
+                (op and op['id'] != thread_id)
+                or (page_num == 1 and not op)
+                or (not replies and (not op or total_pages > 1))
+            ):
+                raise FetchError(f'第 {page_num} 页内容不完整或串号不符，请重新下载', code='PARSE_FAILED')
             # Cookie 失效的症状是翻页拿到同样的楼层，按楼层 ID 指纹判断（不能用页面长度，会误判）
             if replies:
                 signature = (len(replies), tuple(post['id'] for post in replies))
@@ -458,11 +473,10 @@ def download_thread(
                     raise CookieInvalid()
                 seen_signatures.add(signature)
             pages[page_num] = page_html
-            state['done'] += 1
+            if on_page and page_num >= first_page_num:
+                on_page(len(pages), need, len(replies))
 
         absorb(first_page_num, first_html)
-        if on_page:
-            on_page(state['done'], need, len(pages[first_page_num]))
 
         def fetch_one(page_num: int) -> tuple[int, str]:
             if should_stop and should_stop():
@@ -472,28 +486,22 @@ def download_thread(
 
         if workers == 1:
             for page_num in plan:
-                page_number, page_html = fetch_one(page_num)
-                absorb(page_number, page_html)
-                if on_page:
-                    on_page(state['done'], need, len(pages[page_number]))
+                absorb(*fetch_one(page_num))
         else:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='nmb-fetch') as pool:
                 futures = {pool.submit(fetch_one, page_num): page_num for page_num in plan}
                 try:
                     for future in as_completed(futures):
-                        page_number, page_html = future.result()
-                        with lock:
-                            absorb(page_number, page_html)
-                            done = state['done']
-                        if on_page:
-                            on_page(done, need, len(page_html))
+                        # as_completed 的消费和进度回调都在当前线程串行执行。
+                        absorb(*future.result())
                 except BaseException:
                     for future in futures:
                         future.cancel()
                     raise
 
-        if first_page_num > 1:
-            # 增量：补一次第 1 页，保证串首/标题能解析出来
-            pages[1] = session.get(f'{BASE}/t/{thread_id}?page=1')
+        if home_html is not None:
+            absorb(1, home_html)
+        if should_stop and should_stop():
+            raise FetchError('任务已取消', code='CANCELLED')
 
     return build_thread(thread_id, sorted(pages.items()))

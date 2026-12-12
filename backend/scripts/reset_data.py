@@ -18,10 +18,12 @@ from sqlalchemy import delete, func, select  # noqa: E402
 from app.db import SessionLocal, init_db  # noqa: E402
 from app.models import (  # noqa: E402
     DownloadTask,
+    PendingCleanup,
     Post,
     PostBody,
     SysLog,
     TagRegistry,
+    TaskSlot,
     Thread,
     ThreadTag,
 )
@@ -31,6 +33,8 @@ from app.settings import settings  # noqa: E402
 TABLES = [
     ('thread_tag', ThreadTag),
     ('tag_registry', TagRegistry),
+    ('pending_cleanup', PendingCleanup),
+    ('task_slot', TaskSlot),
     ('download_task', DownloadTask),
     ('sys_log', SysLog),
     ('post_body', PostBody),

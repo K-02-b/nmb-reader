@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, File, Path, UploadFile
+from fastapi import APIRouter, Depends, File, Path, Query, UploadFile
 from pydantic import ConfigDict, Field
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
@@ -68,6 +68,7 @@ def _to_bool(value: str) -> bool:
 class SettingsIn(CamelModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra='ignore')
 
+    expected_user_id: int | None = None
     theme: str | None = None
     accent: str | None = None
     font_size: float | None = None
@@ -107,8 +108,10 @@ def _read_settings(db: Session, user: AppUser) -> UserSettingsOut:
         coerce = SETTING_TYPES.get(key, str)  # 显式声明类型，不能靠默认值的 type()（15 是 int、15.0 才是 float）
         try:
             value = _to_bool(raw[key]) if key in SETTING_BOOLS else coerce(raw[key])
-            if key in ('fetch_max_pages', 'fetch_concurrency'):
+            if key == 'fetch_max_pages':
                 value = prefs_service.clamp(value)
+            elif key == 'fetch_concurrency':
+                value = prefs_service.clamp_concurrency(value)
             setattr(out, key, value)
         except (TypeError, ValueError):
             continue
@@ -138,7 +141,13 @@ def _write_setting(db: Session, user_id: int, key: str, value: str) -> None:
 
 
 @router.get('/settings', response_model=UserSettingsOut, summary='读取个人设置（多端同步）')
-def get_settings(db: Session = Depends(get_db), user: AppUser = Depends(require_user)) -> UserSettingsOut:
+def get_settings(
+    db: Session = Depends(get_db),
+    user: AppUser = Depends(require_user),
+    expected_user_id: int | None = Query(None, alias='expectedUserId'),
+) -> UserSettingsOut:
+    if expected_user_id is not None and expected_user_id != user.user_id:
+        raise ApiError('登录账号已切换，请刷新页面', 'ACCOUNT_CHANGED', 409)
     return _read_settings(db, user)
 
 
@@ -146,6 +155,9 @@ def get_settings(db: Session = Depends(get_db), user: AppUser = Depends(require_
 def put_settings(
     payload: SettingsIn, db: Session = Depends(get_db), user: AppUser = Depends(require_user)
 ) -> UserSettingsOut:
+    # 同源多标签页共享登录 Cookie。拒绝上一账号的延迟保存。
+    if payload.expected_user_id is not None and payload.expected_user_id != user.user_id:
+        raise ApiError('登录账号已切换，请刷新页面', 'ACCOUNT_CHANGED', 409)
     for key in SETTING_KEYS:
         if key not in payload.model_fields_set:
             continue
@@ -165,8 +177,8 @@ def put_settings(
             _write_setting(db, user.user_id, key, str(coerce(value)))
     if payload.blacklist_cookies is not None:
         db.execute(delete(BlacklistCookie).where(BlacklistCookie.user_id == user.user_id))
-        for cookie in {c.strip().upper() for c in payload.blacklist_cookies if c.strip()}:
-            db.add(BlacklistCookie(user_id=user.user_id, cookie=cookie[:16]))
+        for cookie in {c.strip().upper()[:16] for c in payload.blacklist_cookies if c.strip()}:
+            db.add(BlacklistCookie(user_id=user.user_id, cookie=cookie))
     if payload.blacklist_threads is not None:
         db.execute(delete(BlacklistThread).where(BlacklistThread.user_id == user.user_id))
         for thread_id in {int(t) for t in payload.blacklist_threads if t}:
@@ -177,9 +189,20 @@ def put_settings(
 
 # ---- 书签 ----
 @router.get('/bookmarks', response_model=list[BookmarkOut], summary='我的书签')
-def list_bookmarks(db: Session = Depends(get_db), user: AppUser = Depends(require_user)) -> list[BookmarkOut]:
+def list_bookmarks(
+    db: Session = Depends(get_db),
+    user: AppUser = Depends(require_user),
+    expected_user_id: int | None = Query(None, alias='expectedUserId'),
+) -> list[BookmarkOut]:
+    if expected_user_id is not None and expected_user_id != user.user_id:
+        raise ApiError('登录账号已切换，请刷新页面', 'ACCOUNT_CHANGED', 409)
     rows = list(
-        db.scalars(select(Bookmark).where(Bookmark.user_id == user.user_id).order_by(Bookmark.created_at.desc()))
+        db.scalars(
+            select(Bookmark)
+            .join(Thread, Thread.thread_id == Bookmark.thread_id)
+            .where(Bookmark.user_id == user.user_id)
+            .order_by(Bookmark.created_at.desc())
+        )
     )
     items: list[BookmarkOut] = []
     for bookmark in rows:

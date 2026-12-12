@@ -10,12 +10,16 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import Field, field_validator
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
-from ..db import SessionLocal, get_db
+from ..db import get_db, managed_session
 from ..deps import require_download, require_user
+from ..errors import unauthorized
 from ..models import AppUser, DownloadTask
 from ..schemas import CamelModel, DownloadTaskOut
+from ..services import auth
 from ..services import queue as queue_service
+from ..settings import settings
 
 router = APIRouter(prefix='/api/downloads', tags=['downloads'])
 
@@ -32,9 +36,9 @@ STREAM_LIMIT_MAX = 500
 
 
 class SubmitIn(CamelModel):
-    thread_id: int = Field(alias='threadId')
+    thread_id: int = Field(alias='threadId', ge=1, le=2**31 - 1)
     source: str = 'XD'
-    title: str | None = None
+    title: str | None = Field(None, max_length=255)
 
     @field_validator('thread_id', mode='before')
     @classmethod
@@ -141,7 +145,6 @@ async def stream(
     since: int | None = Query(None, ge=0),
     status_kind: str | None = Query(None, alias='status', pattern='^(active|done|failed)$'),
     with_ahead: bool = Query(False, alias='withAhead', description='是否带排队位置（管理页用）'),
-    _user: AppUser = Depends(require_user),
 ) -> StreamingResponse:
     """连上先推一次全量（`event: tasks`），之后只推变化的任务。
 
@@ -153,6 +156,20 @@ async def stream(
     有任务在跑 1s 一次，全空闲 3s 一次。
     """
 
+    # 流式响应不能持有请求级数据库依赖。每轮都用短会话复核登录态，
+    # 在线程池执行同步数据库操作，连接归还后再发送数据。
+    token = request.cookies.get(settings.cookie_name)
+
+    def snapshot() -> list[dict] | None:
+        with managed_session() as db:
+            if auth.resolve_session(db, token) is None:
+                return None
+            return [task.model_dump(by_alias=True) for task in _tasks(db, limit, since, status_kind, with_ahead)]
+
+    initial = await run_in_threadpool(snapshot)
+    if initial is None:
+        raise unauthorized()
+
     async def event_source() -> AsyncIterator[str]:
         # 断线后浏览器隔多久重连（毫秒）
         yield 'retry: 3000\n\n'
@@ -162,8 +179,9 @@ async def stream(
         while True:
             if await request.is_disconnected():
                 break
-            with SessionLocal() as db:
-                payload = [task.model_dump(by_alias=True) for task in _tasks(db, limit, since, status_kind, with_ahead)]
+            payload = initial if first else await run_in_threadpool(snapshot)
+            if payload is None:
+                return
             # 逐条比对序列化结果：状态、进度、排队位置、消息有任何变化都算
             current = {item['taskId']: json.dumps(item, ensure_ascii=False, sort_keys=True) for item in payload}
             if first:

@@ -5,11 +5,12 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..errors import ApiError, conflict, not_found
-from ..models import DownloadTask, Thread
+from ..models import DownloadTask, Post, TaskSlot, Thread
 from ..services.auth import log, now_ts
 from ..settings import settings
 
@@ -34,7 +35,7 @@ TASK_KINDS: dict[str, set[str]] = {
 IN_FLIGHT = {'downloading', 'downloaded', 'writing', 'written', 'indexing', 'images_running'}
 KIND_DOWNLOAD = 'download'
 KIND_IMAGES = 'images'
-CANCELLABLE = {'queued', 'downloading', 'downloaded', 'writing', 'cancelling'}
+CANCELLABLE = {'queued', 'downloading', 'downloaded', 'cancelling'}
 # 目前只有 X岛（XD）接入了抓取链路；AWD / BOG 尚未实现，不接受提交
 SOURCES = {'XD'}
 
@@ -57,6 +58,41 @@ class QueuedTask:
 
 
 # ---- 提交 / 取消 / 重试 ----
+def _commit_queued(db: Session, task: DownloadTask) -> None:
+    """新建和重试都在同一事务抢占唯一位置，避免先查后写的竞态。"""
+    key = (task.thread_id, task.kind)
+    db.add(TaskSlot(thread_id=task.thread_id, kind=task.kind, task=task))
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if db.get(TaskSlot, key) is None:
+            raise
+        raise conflict('该串已有任务在进行中', 'TASK_EXISTS') from exc
+
+
+def _release(db: Session, task_id: str) -> None:
+    db.execute(delete(TaskSlot).where(TaskSlot.task_id == task_id))
+
+
+def first_missing_page(db: Session, thread_id: int, last: int) -> int:
+    """老库可能存在中间空页。从最早的缺口或末页开始连续重抓。"""
+    if last <= 1:
+        return 1
+    pages = db.scalars(
+        select(Post.page_num)
+        .where(Post.thread_id == thread_id, Post.page_num > 0, Post.page_num < last)
+        .distinct()
+        .order_by(Post.page_num)
+    )
+    expected = 1
+    for page in pages:
+        if page != expected:
+            break
+        expected += 1
+    return expected
+
+
 def submit_task(
     db: Session,
     thread_id: int,
@@ -65,22 +101,20 @@ def submit_task(
     username: str,
     user_id: int | None = None,
 ) -> DownloadTask:
-    if thread_id <= 0 or thread_id > 10**12:
+    if thread_id <= 0 or thread_id > 2**31 - 1:
         raise ApiError('串号不合法，请输入纯数字的串号', 'BAD_THREAD_ID')
     source = (source or 'XD').upper()
     if source not in SOURCES:
         raise ApiError('下载来源目前只支持 XD（X岛）；AWD / BOG 暂未接入', 'BAD_SOURCE')
 
     running = db.scalar(
-        select(DownloadTask).where(
-            DownloadTask.thread_id == thread_id, DownloadTask.status.notin_(FINISHED | {'cancelled'})
-        )
+        select(DownloadTask).where(DownloadTask.thread_id == thread_id, DownloadTask.status.notin_(FINISHED))
     )
     if running is not None:
         raise conflict('该串已有下载任务在进行中', 'TASK_EXISTS')
 
     existing = db.get(Thread, thread_id)
-    incremental = existing is not None and existing.page_count > 0
+    incremental = existing is not None
     task = DownloadTask(
         task_id=new_task_id(),
         kind=KIND_DOWNLOAD,
@@ -91,12 +125,11 @@ def submit_task(
         page=existing.page_count if incremental else 0,
         total_pages=0,
         written=0,
-        message='串已存在，将只更新最后一页及之后的内容' if incremental else None,
+        message='串已存在，将从缺页或末页开始更新' if incremental else None,
         submitted_by=username,
         submitted_at=now_ts(),
     )
-    db.add(task)
-    db.commit()
+    _commit_queued(db, task)
     log(
         db,
         'info',
@@ -133,8 +166,12 @@ def enqueue_images(db: Session, thread_id: int, username: str, total: int = 0) -
         submitted_by=username,
         submitted_at=now_ts(),
     )
-    db.add(task)
-    db.commit()
+    try:
+        _commit_queued(db, task)
+    except ApiError as exc:
+        if exc.code == 'TASK_EXISTS':
+            return None
+        raise
     log(db, 'info', 'images', f'已排队图片任务 {task.task_id}（No.{thread_id}，待下载 {total} 张）')
     return task
 
@@ -147,14 +184,21 @@ def cancel_task(db: Session, task_id: str, user_id: int | None = None) -> Downlo
         raise conflict('任务已完成，无法取消', 'TASK_FINISHED')
     if task.status not in CANCELLABLE:
         raise conflict('当前状态无法取消', 'TASK_NOT_CANCELLABLE')
-    if task.status == 'queued':
-        # 未被领取则直接取消，否则置 cancelling 由 worker 在页边界终止
-        task.status = 'cancelled'
-        task.message = '已取消'
-        task.finished_at = now_ts()
-    else:
-        task.status = 'cancelling'
-        task.message = '正在取消'
+    queued = task.status == 'queued'
+    changed = db.execute(
+        update(DownloadTask)
+        .where(DownloadTask.task_id == task_id, DownloadTask.status == task.status)
+        .values(
+            status='cancelled' if queued else 'cancelling',
+            message='已取消' if queued else '正在取消',
+            finished_at=now_ts() if queued else None,
+        )
+    )
+    if not changed.rowcount:
+        db.rollback()
+        raise conflict('任务状态已变更，请刷新后重试', 'TASK_CHANGED')
+    if queued:
+        _release(db, task_id)
     db.commit()
     log(db, 'warn', 'download', f'请求取消任务 {task_id}', user_id)
     return task
@@ -164,12 +208,25 @@ def retry_task(db: Session, task_id: str, user_id: int | None = None) -> Downloa
     task = db.get(DownloadTask, task_id)
     if task is None:
         raise not_found('任务不存在', 'TASK_NOT_FOUND')
-    task.status = 'queued'
-    task.message = None
-    task.page = 0
-    task.written = 0
-    task.finished_at = None
-    db.commit()
+    if task.status not in TASK_KINDS['failed']:
+        raise conflict('只有失败的任务可以重试', 'TASK_NOT_RETRYABLE')
+    if db.scalar(
+        select(DownloadTask.task_id)
+        .where(DownloadTask.thread_id == task.thread_id, DownloadTask.status.notin_(FINISHED))
+        .limit(1)
+    ):
+        raise conflict('该串已有任务在进行中', 'TASK_EXISTS')
+    changed = db.execute(
+        update(DownloadTask)
+        .where(DownloadTask.task_id == task_id, DownloadTask.status == task.status)
+        .values(
+            status='queued', message=None, page=0, written=0, total_pages=0, finished_at=None, submitted_at=now_ts()
+        )
+    )
+    if not changed.rowcount:
+        db.rollback()
+        raise conflict('任务状态已变更，请刷新后重试', 'TASK_CHANGED')
+    _commit_queued(db, task)
     log(db, 'info', 'download', f'重新提交任务 {task_id}', user_id)
     return task
 
@@ -188,33 +245,21 @@ def list_tasks(db: Session, limit: int = 100, since: int | None = None, kind: st
 def ahead_of(db: Session, task: DownloadTask) -> int:
     if task.status != 'queued':
         return 0
-    return int(
-        db.scalar(
-            select(func.count())
-            .select_from(DownloadTask)
-            .where(DownloadTask.status == 'queued', DownloadTask.submitted_at < task.submitted_at)
-        )
-        or 0
-    )
+    return ahead_positions(db).get(task.task_id, 0)
 
 
 def ahead_positions(db: Session) -> dict[str, int]:
-    """一次算出所有排队任务的排队位置，避免每个任务一条 COUNT。
-
-    口径与 ahead_of 一致：前面有多少个 submitted_at 严格更小的排队任务
-    （也就是 claim_next 的取任务顺序）；同一秒提交的互不算前面有人。
-    列表与 SSE 每次推送都只要两条查询，而不是 1 + N 条。
-    """
+    """正文与图片分别排队；同秒提交时按任务号稳定排序，与领取顺序一致。"""
     rows = db.execute(
-        select(DownloadTask.task_id, DownloadTask.submitted_at)
+        select(DownloadTask.kind, DownloadTask.task_id)
         .where(DownloadTask.status == 'queued')
-        .order_by(DownloadTask.submitted_at)
-    ).all()
+        .order_by(DownloadTask.kind, DownloadTask.submitted_at, DownloadTask.task_id)
+    )
     positions: dict[str, int] = {}
-    base_of_ts: dict[int, int] = {}
-    for index, (task_id, submitted_at) in enumerate(rows):
-        base = base_of_ts.setdefault(submitted_at, index)
-        positions[task_id] = base
+    counts: dict[str, int] = {}
+    for kind, task_id in rows:
+        positions[task_id] = counts.get(kind, 0)
+        counts[kind] = positions[task_id] + 1
     return positions
 
 
@@ -239,18 +284,27 @@ def finalize_cancelling(db: Session) -> int:
         task.status = 'cancelled'
         task.message = '已取消'
         task.finished_at = now_ts()
+        _release(db, task.task_id)
     if rows:
         db.commit()
     return len(rows)
 
 
-def claim_next(db: Session) -> QueuedTask | None:
-    """取最早的一个排队任务并置为 downloading。"""
-    finalize_cancelling(db)
-    task = db.scalar(
-        select(DownloadTask).where(DownloadTask.status == 'queued').order_by(DownloadTask.submitted_at).limit(1)
-    )
+def claim_next(db: Session, kind: str | None = None) -> QueuedTask | None:
+    """正文与图片有独立消费者。单步执行时优先取正文。"""
+    stmt = select(DownloadTask).where(DownloadTask.status == 'queued')
+    if kind:
+        stmt = stmt.where(DownloadTask.kind == kind)
+    task = db.scalar(stmt.order_by(DownloadTask.kind, DownloadTask.submitted_at, DownloadTask.task_id).limit(1))
     if task is None:
+        return None
+    changed = db.execute(
+        update(DownloadTask)
+        .where(DownloadTask.task_id == task.task_id, DownloadTask.status == 'queued')
+        .values(status='images_running' if task.kind == KIND_IMAGES else 'downloading')
+    )
+    if not changed.rowcount:
+        db.rollback()
         return None
 
     if task.kind == KIND_IMAGES:
@@ -272,13 +326,13 @@ def claim_next(db: Session) -> QueuedTask | None:
     existing = db.get(Thread, task.thread_id)
     start_page = 1
     replace = True
-    if existing is not None and existing.page_count > 0 and task.source == 'XD':
-        start_page = max(1, existing.page_count)
+    if existing is not None and task.source == 'XD':
+        start_page = first_missing_page(db, task.thread_id, existing.page_count)
         replace = False
 
     task.status = 'downloading'
     task.page = 0
-    task.message = '开始下载' if replace else '增量更新：只补最后一页及之后'
+    task.message = '开始下载' if replace else f'增量更新：从第 {start_page} 页开始'
     db.commit()
     return QueuedTask(
         task_id=task.task_id,
@@ -307,18 +361,37 @@ def set_status(db: Session, task_id: str, status: str, message: str | None = Non
     task = db.get(DownloadTask, task_id)
     if task is None:
         return None
+    if task.status in FINISHED:
+        return task
+    if status == 'failed' and is_cancelling(db, task_id):
+        status, message = 'cancelled', '已取消'
     task.status = status
     if message is not None:
         task.message = message[:512]
     if status in FINISHED:
         task.finished_at = now_ts()
+        _release(db, task_id)
     db.commit()
     return task
 
 
 def is_cancelling(db: Session, task_id: str) -> bool:
-    task = db.get(DownloadTask, task_id)
-    return task is not None and task.status == 'cancelling'
+    return db.scalar(select(DownloadTask.status).where(DownloadTask.task_id == task_id)) == 'cancelling'
+
+
+def advance_download(db: Session, task_id: str, current: str, target: str, message: str) -> bool:
+    """和取消请求竞争同一行。写入开始后拒绝新的取消请求。"""
+    changed = db.execute(
+        update(DownloadTask)
+        .where(DownloadTask.task_id == task_id, DownloadTask.status == current)
+        .values(status=target, message=message)
+    )
+    db.commit()
+    if changed.rowcount:
+        return True
+    if is_cancelling(db, task_id):
+        set_status(db, task_id, 'cancelled', '已取消')
+    return False
 
 
 def set_written(db: Session, task_id: str, written: int) -> None:

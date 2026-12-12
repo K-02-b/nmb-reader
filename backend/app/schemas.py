@@ -68,6 +68,7 @@ class TagVocabulary(CamelModel):
 
 
 class SessionOut(CamelModel):
+    user_id: int
     username: str
     group: str
     permissions: list[str]

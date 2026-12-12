@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type HTMLAttributes, type ReactNode } from 'react';
+import { postImageUrl } from '../api/client';
 import type { Post } from '../api/types';
 import { renderPostBody } from './render';
 import { fmtIslandTime } from './format';
@@ -29,7 +30,7 @@ export function PostView({ post, highlight, onQuote, actions, hideImage, collaps
   const bodyRef = useRef<HTMLDivElement>(null);
 
   const collapsed = Boolean(collapse) && !expanded;
-  const showImage = Boolean(post.img) && !imgFailed;
+  const showImage = !imgFailed;
 
   // 折叠时才量：展开状态下正文和容器一样高，量出来永远是「没超出」，按钮就没了
   useEffect(() => {
@@ -60,11 +61,16 @@ export function PostView({ post, highlight, onQuote, actions, hideImage, collaps
         </button>
       )}
 
-      {!hideImage && post.img && (
+      {!hideImage && (post.img || post.imgSource) && (
         <figure className="post-image">
           {showImage ? (
-            <a href={post.imgSource ?? post.img} target="_blank" rel="noreferrer">
-              <img src={post.img} alt={`No.${post.id} 的附图`} loading="lazy" onError={() => setImgFailed(true)} />
+            <a href={postImageUrl(post)} target="_blank" rel="noreferrer">
+              <img
+                src={postImageUrl(post)}
+                alt={`No.${post.id} 的附图`}
+                loading="lazy"
+                onError={() => setImgFailed(true)}
+              />
             </a>
           ) : (
             <div className="post-image-fallback">

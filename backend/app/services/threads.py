@@ -339,8 +339,8 @@ def list_post_bookmarks(db: Session, user_id: int, thread_id: int | None = None)
             Post.page_num,
             PostBody.content,
         )
-        .outerjoin(Post, and_(Post.thread_id == PostBookmark.thread_id, Post.id == PostBookmark.post_id))
-        .outerjoin(PostBody, and_(PostBody.thread_id == PostBookmark.thread_id, PostBody.id == PostBookmark.post_id))
+        .join(Post, and_(Post.thread_id == PostBookmark.thread_id, Post.id == PostBookmark.post_id))
+        .join(PostBody, and_(PostBody.thread_id == PostBookmark.thread_id, PostBody.id == PostBookmark.post_id))
         .where(PostBookmark.user_id == user_id)
         .order_by(PostBookmark.created_at.desc(), PostBookmark.post_id.desc())
     )

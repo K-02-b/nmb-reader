@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../../api/client';
-import type { Paged, Tag, Thread, ThreadQuery } from '../../api/types';
+import type { Tag, Thread, ThreadQuery } from '../../api/types';
 import { useApp } from '../../state/AppContext';
 import { useTagVocab } from '../../state/TagVocabContext';
 import { FilterPanel } from '../../components/FilterPanel';
@@ -67,39 +67,75 @@ export function MobileHomePage() {
   const canManage = Boolean(session?.permissions.includes('thread.edit'));
   const canDownload = Boolean(session?.permissions.includes('thread.download'));
 
-  // 筛选条件一变就回到第一页（对象只在 patch 时换新，所以可以直接进依赖）
+  const requestVersion = useRef(0);
+  const revealHandled = useRef(false);
+
+  // 初次展示、重试与刷新共用一次完整提交，不能只取成功的页跳过失败页。
+  const loadPages = useCallback(
+    async (count: number, silent = false, reveal: number | null = null) => {
+      const version = ++requestVersion.current;
+      setMore(false);
+      if (!silent) setLoading(true);
+      setError('');
+      try {
+        if (reveal) {
+          const position = await api.threadPosition(reveal, { ...query, pageSize: PAGE_SIZE }).catch(() => null);
+          if (version !== requestVersion.current) return;
+          if (position) count = position.page;
+          else notify('当前筛选条件下看不到这个串', 'warn');
+        }
+        const pages = await Promise.all(
+          Array.from({ length: count }, (_, index) =>
+            api.fetchThreads({ ...query, page: index + 1, pageSize: PAGE_SIZE }),
+          ),
+        );
+        if (version !== requestVersion.current) return;
+        setItems(pages.flatMap((item) => item.items));
+        setTotal(pages[0].total);
+        setPage(count);
+        if (reveal) {
+          revealHandled.current = true;
+          window.setTimeout(() => {
+            const el = document.querySelector(`[data-flip-id="${reveal}"]`);
+            if (el && version === requestVersion.current) flashThread(el);
+          }, 150);
+        }
+      } catch (error) {
+        if (version === requestVersion.current) setError(error instanceof Error ? error.message : '加载失败');
+      } finally {
+        if (version === requestVersion.current) setLoading(false);
+      }
+    },
+    [notify, query],
+  );
+
   useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    setError('');
-    api
-      .fetchThreads({ ...query, page: 1, pageSize: PAGE_SIZE })
-      .then((result) => {
-        if (!alive) return;
-        setItems(result.items);
-        setTotal(result.total);
-        setPage(1);
-      })
-      .catch((e: unknown) => alive && setError(e instanceof Error ? e.message : '加载失败'))
-      .finally(() => alive && setLoading(false));
+    setPage(1);
+    void loadPages(1, false, revealHandled.current ? null : revealId);
     return () => {
-      alive = false;
+      requestVersion.current += 1;
     };
-  }, [query]);
+  }, [loadPages, revealId]);
 
   const loadMore = useCallback(async () => {
-    if (more || loading || items.length >= total) return;
+    if (more || loading || error || items.length >= total) return;
     const next = page + 1;
+    const version = ++requestVersion.current;
     setMore(true);
-    const result = await api.fetchThreads({ ...query, page: next, pageSize: PAGE_SIZE }).catch(() => null);
-    setMore(false);
-    if (!result) return;
-    setItems((prev) => [...prev, ...result.items]);
-    setTotal(result.total);
-    setPage(next);
-  }, [items.length, loading, more, page, query, total]);
+    try {
+      const result = await api.fetchThreads({ ...query, page: next, pageSize: PAGE_SIZE });
+      if (version !== requestVersion.current) return;
+      setItems((prev) => [...prev, ...result.items]);
+      setTotal(result.total);
+      setPage(next);
+    } catch (err) {
+      if (version === requestVersion.current) setError(err instanceof Error ? err.message : '加载失败');
+    } finally {
+      if (version === requestVersion.current) setMore(false);
+    }
+  }, [items.length, loading, more, page, query, total, error]);
 
-  // 滚到底自动续页：哨兵进入视口就再拉一页，不用像桌面端那样点页码
+  // 当前批次被黑名单全部隐藏时，仍须保留哨兵以加载下一页。
   const sentinel = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = sentinel.current;
@@ -114,51 +150,12 @@ export function MobileHomePage() {
     return () => observer.disconnect();
   }, [loadMore]);
 
-  /** 重新拉取当前已经翻出来的这些页（后台任务结束后用，保持滚动位置不乱跳） */
-  const reload = useCallback(async () => {
-    const pages = await Promise.all(
-      Array.from({ length: page }, (_, index) =>
-        api.fetchThreads({ ...query, page: index + 1, pageSize: PAGE_SIZE }).catch(() => null),
-      ),
-    );
-    const ok = pages.filter((item): item is Paged<Thread> => item !== null);
-    if (ok.length === 0) return;
-    setItems(ok.flatMap((item) => item.items));
-    setTotal(ok[0].total);
-  }, [page, query]);
-
-  const lastPulse = useRef(0);
+  const lastPulse = useRef(taskPulse);
   useEffect(() => {
     if (taskPulse === lastPulse.current) return;
     lastPulse.current = taskPulse;
-    void reload();
-  }, [reload, taskPulse]);
-
-  // 「在目录显示」：本页有就滚过去；没有就先问后端排第几页，把前几页一次取回来再滚
-  const revealHandled = useRef(false);
-  useEffect(() => {
-    if (!revealId || revealHandled.current) return;
-    revealHandled.current = true;
-    void (async () => {
-      const position = await api.threadPosition(revealId, { ...query, pageSize: PAGE_SIZE }).catch(() => null);
-      if (!position) {
-        notify('当前筛选条件下看不到这个串', 'warn');
-        return;
-      }
-      const pages = await Promise.all(
-        Array.from({ length: position.page }, (_, index) =>
-          api.fetchThreads({ ...query, page: index + 1, pageSize: PAGE_SIZE }),
-        ),
-      );
-      setItems(pages.flatMap((item) => item.items));
-      setTotal(pages[0].total);
-      setPage(position.page);
-      window.setTimeout(() => {
-        const el = document.querySelector(`[data-flip-id="${revealId}"]`);
-        if (el) flashThread(el);
-      }, 150);
-    })();
-  }, [notify, query, revealId]);
+    void loadPages(page, true);
+  }, [loadPages, page, taskPulse]);
 
   const patch = (next: Partial<ThreadQuery>) => setQuery((prev) => ({ ...prev, ...next }));
 
@@ -215,12 +212,12 @@ export function MobileHomePage() {
         {!loading && error && (
           <div className="empty">
             <p className="error-text">{error}</p>
-            <button className="btn" onClick={() => void reload()}>
+            <button className="btn" onClick={() => void loadPages(page)}>
               重新加载
             </button>
           </div>
         )}
-        {!loading && !error && visible.length === 0 && <div className="empty">没有匹配的串</div>}
+        {!loading && !error && !hasMore && visible.length === 0 && <div className="empty">没有匹配的串</div>}
         {!loading &&
           !error &&
           visible.map((thread) => (
@@ -235,7 +232,7 @@ export function MobileHomePage() {
               onTagClick={onTagClick}
             />
           ))}
-        {!loading && !error && visible.length > 0 && (
+        {!loading && !error && (visible.length > 0 || hasMore) && (
           <div className="m-load-more" ref={sentinel}>
             {more ? '加载中…' : hasMore ? '滚到底部继续加载' : '没有更多了'}
           </div>
@@ -274,7 +271,7 @@ export function MobileHomePage() {
                 disabled={updatingId === actionThread.threadId}
                 onClick={() => void updateThread(actionThread.threadId)}
               >
-                {updatingId === actionThread.threadId ? '提交中…' : '更新（补最后一页及之后）'}
+                {updatingId === actionThread.threadId ? '提交中…' : '更新（从缺页或末页开始）'}
               </button>
             )}
             {canManage && (

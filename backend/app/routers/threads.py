@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import Field
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..deps import require_thread_edit, require_user
-from ..errors import not_found
-from ..models import AppUser, Post, PostBody, PostBookmark, TagRegistry, Thread, ThreadTag
+from ..errors import conflict, not_found
+from ..models import AppUser, DownloadTask, PendingCleanup, Post, PostBody, PostBookmark, TagRegistry, Thread, ThreadTag
 from ..schemas import CamelModel, Paged, PostBookmarkOut, PostOut, TagOut, TagVocabulary, ThreadOut
 from ..services import auth as auth_service
+from ..services import maintenance
+from ..services import queue as queue_service
 from ..services import threads as service
 
 # 整路由要求登录：目录、串详情、楼层、标签都是内容接口，不允许匿名读取。
@@ -40,6 +42,7 @@ def list_threads(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100, alias='pageSize'),
     db: Session = Depends(get_db),
+    user: AppUser = Depends(require_user),
 ) -> Paged[ThreadOut]:
     query = service.ThreadQuery(
         keyword=keyword,
@@ -51,6 +54,7 @@ def list_threads(
         status=status,
         tags=[t for t in tags if t],
         bookmarked_only=bookmarked_only,
+        user_id=user.user_id,
         sort=sort,
         page=page,
         page_size=page_size,
@@ -78,7 +82,7 @@ def thread_position(
     sort: str = 'updated_desc',
     page_size: int = Query(10, ge=1, le=100, alias='pageSize'),
     db: Session = Depends(get_db),
-    _user: AppUser = Depends(require_user),
+    user: AppUser = Depends(require_user),
 ) -> dict:
     query = service.ThreadQuery(
         keyword=keyword,
@@ -89,6 +93,7 @@ def thread_position(
         status=status,
         tags=[t for t in tags if t],
         bookmarked_only=bookmarked_only,
+        user_id=user.user_id,
         sort=sort,
         page_size=page_size,
     )
@@ -128,6 +133,29 @@ def get_post(post_id: int, db: Session = Depends(get_db)) -> PostOut:
     if post is None:
         raise not_found('找不到这一楼（可能未被下载）', 'POST_NOT_FOUND')
     return post
+
+
+@router.get('/posts/{post_id}/position', summary='按当前分页方式定位楼层')
+def post_position(
+    post_id: int,
+    page_size: int = Query(20, ge=1, le=200, alias='pageSize'),
+    paging_mode: str = Query('island', alias='pagingMode', pattern='^(island|custom)$'),
+    po_only: bool = Query(False, alias='poOnly'),
+    db: Session = Depends(get_db),
+) -> dict:
+    post = db.scalar(select(Post).where(Post.id == post_id))
+    if post is None:
+        raise not_found('找不到这一楼（可能未被下载）', 'POST_NOT_FOUND')
+    # 目标不是 Po 时自动退出只看 Po。自定义分页和 list_posts 一样按实际楼号排序。
+    po_only = po_only and post.is_po
+    if paging_mode == 'island' and not po_only:
+        page = max(1, post.page_num)
+    else:
+        stmt = select(func.count()).select_from(Post).where(Post.thread_id == post.thread_id, Post.id < post_id)
+        if po_only:
+            stmt = stmt.where(Post.is_po.is_(True))
+        page = (db.scalar(stmt) or 0) // page_size + 1
+    return {'threadId': post.thread_id, 'page': page, 'poOnly': po_only}
 
 
 # ---- 写操作（需要 thread.edit 权限） ----
@@ -192,11 +220,20 @@ def delete_thread(
 ) -> Response:
     if db.get(Thread, thread_id) is None:
         raise not_found('串不存在', 'THREAD_NOT_FOUND')
+    running = db.scalar(
+        select(DownloadTask.task_id)
+        .where(DownloadTask.thread_id == thread_id, DownloadTask.status.notin_(queue_service.FINISHED))
+        .limit(1)
+    )
+    if running:
+        raise conflict('该串仍有任务运行，请在任务结束后删除', 'TASK_EXISTS')
+    db.merge(PendingCleanup(thread_id=thread_id, retry_at=auth_service.now_ts() + 60))
     db.execute(delete(PostBody).where(PostBody.thread_id == thread_id))
     db.execute(delete(Post).where(Post.thread_id == thread_id))
     db.execute(delete(ThreadTag).where(ThreadTag.thread_id == thread_id))
     db.execute(delete(Thread).where(Thread.thread_id == thread_id))
     db.commit()
+    maintenance.finish_cleanup(db, thread_id)
     auth_service.log(db, 'warn', 'thread', f'删除串 No.{thread_id}', user.user_id)
     return Response(status_code=204)
 
