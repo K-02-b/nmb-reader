@@ -13,7 +13,6 @@ from ..errors import not_found
 from ..models import AppUser, PostBody
 from ..schemas import CamelModel
 from ..services import exporter, images, maintenance
-from ..services import threads as thread_service
 
 # 整路由要求登录：图片代理与串导出都是内容接口，不允许匿名读取。
 router = APIRouter(prefix='/api', tags=['assets'], dependencies=[Depends(require_user)])
@@ -50,9 +49,6 @@ def export_thread(
     quality: str = Query('medium', pattern='^(high|medium|low)$', description='内嵌图片的质量档位'),
     db: Session = Depends(get_db),
 ) -> Response:
-    if thread_service.get_thread(db, thread_id) is None:
-        raise not_found('串不存在或不是主串', 'THREAD_NOT_FOUND')
-
     options = exporter.ExportOptions(images=images, quality=quality)
     if format == 'json':
         body: bytes | str = exporter.thread_to_json_text(db, thread_id)

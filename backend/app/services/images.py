@@ -82,6 +82,8 @@ def fetch_thread_images_progress(
         return 0, 0
     workers = max(1, int(concurrency if concurrency is not None else settings.image_concurrency))
     pending = _pending_images(db, thread_id, limit)
+    # 列表中只保留图片位置，之后等待图床时无需占用读连接。
+    db.commit()
     total = len(pending)
     if not pending:
         return 0, 0
@@ -91,8 +93,7 @@ def fetch_thread_images_progress(
     def one(item: tuple[int, str, Path]) -> bool:
         _post_id, source, target = item
         try:
-            with HttpSession(cookie=cookie) as session:
-                data = session.get_bytes(source)
+            data = session.get_bytes(source)
         except Exception as exc:  # noqa: BLE001 - 单张失败不影响其它
             log.warning('图片下载失败 %s: %s', source, exc)
             return False
@@ -112,13 +113,20 @@ def fetch_thread_images_progress(
 
     saved = 0
     done = 0
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='nmb-image') as pool:
-        for ok in pool.map(one, pending):
-            done += 1
-            if ok:
-                saved += 1
-            if on_progress:
-                on_progress(done, total)
+    # httpx.Client 支持多线程共享。同一次任务复用连接，任务结束即销毁用户会话。
+    with (
+        HttpSession(cookie=cookie) as session,
+        ThreadPoolExecutor(max_workers=workers, thread_name_prefix='nmb-image') as pool,
+    ):
+        # 旧版 Python 的 map 一次为整串创建 Future。分块限制排队的图片数。
+        batch = workers * 16
+        for start in range(0, total, batch):
+            for ok in pool.map(one, pending[start : start + batch]):
+                done += 1
+                if ok:
+                    saved += 1
+                if on_progress:
+                    on_progress(done, total)
     return saved, total
 
 

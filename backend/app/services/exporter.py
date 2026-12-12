@@ -19,12 +19,14 @@ import json
 import logging
 import re
 import tempfile
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy.orm import Session
 
+from ..errors import not_found
 from ..schemas import PostOut
 from ..services import images as image_service
 from ..services import nmb_export
@@ -86,12 +88,14 @@ def fmt_time(ts: int) -> str:
 def _require_thread(db: Session, thread_id: int):
     thread = thread_service.get_thread(db, thread_id)
     if thread is None:
-        raise ValueError(f'串不存在：{thread_id}')
+        raise not_found('串不存在或不是主串', 'THREAD_NOT_FOUND')
     return thread
 
 
 def _posts(db: Session, thread_id: int) -> list[PostOut]:
-    posts, _total, _pages = thread_service.list_posts(db, thread_id, page=1, page_size=10**6, paging_mode='custom')
+    posts = thread_service.export_posts(db, thread_id)
+    # 后续取图、转码和排版都只访问快照。
+    db.close()
     return posts
 
 
@@ -117,23 +121,6 @@ def _markers(post: PostOut) -> str:
 
 
 # ---- 图片：本地优先，缺失回源图床，按档位压成 JPEG ----
-def _load_image_bytes(thread_id: int, post: PostOut) -> bytes | None:
-    local = image_service.find_local(thread_id, post.id)
-    if local is not None:
-        return local.read_bytes()
-    source = post.img_source or post.img
-    if not source:
-        return None
-    try:
-        from .nmb_parse import HttpSession
-
-        with HttpSession() as session:
-            return session.get_bytes(source, retries=2)
-    except Exception as exc:  # noqa: BLE001 - 单张失败不该中断导出
-        log.warning('导出取图失败 %s: %s', source, exc)
-        return None
-
-
 def _prepare_image(raw: bytes, quality: str) -> bytes | None:
     from PIL import Image
 
@@ -178,21 +165,35 @@ def _payload(posts: list[PostOut]) -> list[dict]:
 def _prepare_images(thread_id: int, posts: list[PostOut], options: ExportOptions, tmp_dir: Path) -> int:
     if not options.images:
         return 0
+    from .nmb_parse import HttpSession
+
     saved = 0
-    for post in posts:
-        if saved >= MAX_EMBEDDED_IMAGES:
-            log.warning('导出图片达到上限 %s 张，其余只保留文字', MAX_EMBEDDED_IMAGES)
-            break
-        if not (post.img or post.img_source):
-            continue
-        raw = _load_image_bytes(thread_id, post)
-        if not raw:
-            continue
-        prepared = _prepare_image(raw, options.quality)
-        if not prepared:
-            continue
-        (tmp_dir / f'{post.id}.jpg').write_bytes(prepared)
-        saved += 1
+    # 只在首次缺图时创建客户端。单次导出内复用，结束后统一关闭。
+    with ExitStack() as stack:
+        session = None
+        for post in posts:
+            if saved >= MAX_EMBEDDED_IMAGES:
+                log.warning('导出图片达到上限 %s 张，其余只保留文字', MAX_EMBEDDED_IMAGES)
+                break
+            source = post.img_source or post.img
+            if not source:
+                continue
+            local = image_service.find_local(thread_id, post.id)
+            try:
+                if local is not None:
+                    raw = local.read_bytes()
+                else:
+                    if session is None:
+                        session = stack.enter_context(HttpSession())
+                    raw = session.get_bytes(source, retries=2)
+            except Exception as exc:  # 单张失败不影响其余图片
+                log.warning('导出取图失败 No.%s: %s', post.id, type(exc).__name__)
+                continue
+            prepared = _prepare_image(raw, options.quality) if raw else None
+            if not prepared:
+                continue
+            (tmp_dir / f'{post.id}.jpg').write_bytes(prepared)
+            saved += 1
     return saved
 
 
